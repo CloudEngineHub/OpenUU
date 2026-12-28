@@ -311,7 +311,10 @@ fun RemoteWorkspaceView(
     val rawImeBottomPx = WindowInsets.ime.getBottom(density)
     val rawNavBottomPx = WindowInsets.navigationBars.getBottom(density)
     val isSystemImeVisible = rawImeBottomPx > 0
-    val isKeyboardUiActive = showFloatingInputBar || showAuxKeyPanel || isSystemImeVisible || imeSoftKeyboardRequested
+    val isKeyboardUiActive = showFloatingInputBar ||
+        showAuxKeyPanel ||
+        imeSoftKeyboardRequested ||
+        (!hasHardwareKeyboard && isSystemImeVisible)
     var sawImeVisibleForRequest by remember { mutableStateOf(false) }
     LaunchedEffect(isSystemImeVisible, imeRequestSeq) {
         if (isSystemImeVisible) {
@@ -542,7 +545,7 @@ fun RemoteWorkspaceView(
     val showPortraitBottomDock = selectedWindowId != 0 && dockTabStrip && !isWideWorkspaceBar
     val bottomDockHeightPx = if (showPortraitBottomDock) with(density) { 44.dp.toPx() } else 0f
     val imeOverRootBottomPx = (rawImeBottomPx - if (isImmersiveFullscreen) 0 else rawNavBottomPx).coerceAtLeast(0)
-    val canvasBottomOccludedPx = if (isKeyboardUiActive) {
+    val canvasBottomOccludedPx = if (isKeyboardUiActive || isSystemImeVisible) {
         (imeOverRootBottomPx + floatingOverlayHeightPx - bottomDockHeightPx).coerceAtLeast(0f)
     } else {
         0f
@@ -682,6 +685,9 @@ fun RemoteWorkspaceView(
                         focusTargetNormY = lastTapFocusNormY ?: cursorPos.y,
                         onSingleLeftTap = { tappedNorm ->
                             lastTapFocusNormY = tappedNorm.y.coerceIn(0f, 1f)
+                            if (hardwareCaptureActive) {
+                                hardwareFocusRequestSeq++
+                            }
                             if (autoImeOnIBeam && !hasHardwareKeyboard && remotePeerOs != "android") {
                                 pendingAutoImeTapAtMs = System.currentTimeMillis()
                                 pendingAutoImeTapPreKind = cursorKind
@@ -5215,6 +5221,8 @@ private class DirectRemoteImeEditText(context: Context) : EditText(context) {
     var lastHardwareFocusSeq: Long = -1L
     var wasRequested: Boolean = false
     private var internalMutation: Boolean = false
+    private var batchEditDepth: Int = 0
+    private var committedPrefixLen: Int = 0
     private val activeHardwarePresses = mutableMapOf<Int, Pair<Int, Int>>()
 
     fun releaseAllActiveHardwarePresses() {
@@ -5347,6 +5355,12 @@ private class DirectRemoteImeEditText(context: Context) : EditText(context) {
                 onKeyEventCallback?.invoke(macCode, false, false, if (downMods != 0) downMods else null)
                 return true
             }
+            // If ACTION_DOWN of a special key (e.g. Space, Backspace, Enter, Arrows, Tab, Esc) was
+            // consumed by the Android IME to select/delete a candidate and the IME is now idle on
+            // ACTION_UP, absorb the orphan ACTION_UP so focus never escapes and nothing leaks remotely.
+            if (mapSpecialAndroidKeyCode(event.keyCode) != null) {
+                return true
+            }
             return false
         }
 
@@ -5379,8 +5393,17 @@ private class DirectRemoteImeEditText(context: Context) : EditText(context) {
     }
 
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
-        if (handlePhysicalKeyEvent(event)) {
-            return true
+        // Never intercept ACTION_DOWN before the Android IME (`ImeInputStage`)! External-keyboard
+        // Chinese IMEs hold uncommitted Pinyin inside their own candidate bar without a composing
+        // span on EditText, so they must receive Space, Backspace, Enter, Esc, Arrows, and 1..9 first.
+        // Only release keys here whose ACTION_DOWN was already declined by the IME and tracked.
+        if (shouldReleaseTrackedKeyPreIme(event.action, activeHardwarePresses.containsKey(event.keyCode))) {
+            val tracked = activeHardwarePresses.remove(event.keyCode)
+            if (tracked != null) {
+                val (macCode, downMods) = tracked
+                onKeyEventCallback?.invoke(macCode, false, false, if (downMods != 0) downMods else null)
+                return true
+            }
         }
         return super.dispatchKeyEventPreIme(event)
     }
@@ -5422,39 +5445,34 @@ private class DirectRemoteImeEditText(context: Context) : EditText(context) {
     }
 
     private fun flushCommittedTextIfIdle(s: Editable?) {
-        if (internalMutation || s == null) return
+        if (internalMutation || batchEditDepth > 0 || s == null) return
         val compStart = BaseInputConnection.getComposingSpanStart(s)
         val compEnd = BaseInputConnection.getComposingSpanEnd(s)
-        if (compStart >= 0 && compEnd > compStart && compEnd <= s.length) {
-            val preview = s.subSequence(compStart, compEnd).toString().replace("\u200B", "")
-            onComposingCallback?.invoke(preview)
-            return
-        }
-        onComposingCallback?.invoke("")
+        val diff = evaluateSentinelBufferDiff(
+            rawText = s.toString(),
+            compStart = compStart,
+            compEnd = compEnd,
+            committedPrefixLen = committedPrefixLen,
+            sentinelLen = IME_SENTINEL.length
+        )
+        committedPrefixLen = diff.nextCommittedPrefixLen
+        onComposingCallback?.invoke(diff.composingPreview)
 
-        val raw = s.toString()
-        var sentinelCount = 0
-        val committed = StringBuilder()
-        for (ch in raw) {
-            if (ch == '\u200B') sentinelCount++ else committed.append(ch)
+        if (diff.shouldResetToSentinel) {
+            resetToSentinel()
         }
-
-        if (committed.isNotEmpty()) {
-            resetToSentinel()
-            onCommitCallback?.invoke(committed.toString())
-        } else if (sentinelCount < IME_SENTINEL.length) {
-            val deletes = (IME_SENTINEL.length - sentinelCount).coerceIn(1, 8)
-            resetToSentinel()
-            for (i in 0 until deletes) {
-                onBackspaceCallback?.invoke(i > 0 || deletes > 1)
+        if (diff.commitDelta.isNotEmpty()) {
+            onCommitCallback?.invoke(diff.commitDelta)
+        } else if (diff.backspaceCount > 0) {
+            for (i in 0 until diff.backspaceCount) {
+                onBackspaceCallback?.invoke(i > 0 || diff.backspaceCount > 1)
             }
-        } else if (raw != IME_SENTINEL) {
-            resetToSentinel()
         }
     }
 
     fun resetToSentinel() {
         internalMutation = true
+        committedPrefixLen = 0
         try {
             val editable = text
             if (editable != null) {
@@ -5518,6 +5536,31 @@ private class DirectRemoteImeEditText(context: Context) : EditText(context) {
                 val cs = BaseInputConnection.getComposingSpanStart(s)
                 val ce = BaseInputConnection.getComposingSpanEnd(s)
                 return cs >= 0 && ce > cs
+            }
+
+            override fun beginBatchEdit(): Boolean {
+                val ok = super.beginBatchEdit()
+                if (ok) batchEditDepth++
+                return ok
+            }
+
+            override fun endBatchEdit(): Boolean {
+                if (batchEditDepth > 0) batchEditDepth--
+                val ok = super.endBatchEdit()
+                if (batchEditDepth == 0) {
+                    flushCommittedTextIfIdle(text)
+                }
+                return ok
+            }
+
+            override fun performEditorAction(editorAction: Int): Boolean {
+                if (!isComposingNow()) {
+                    flushCommittedTextIfIdle(text)
+                    resetToSentinel()
+                    onKeyTapCallback?.invoke(MacKeyCodes.RETURN, false)
+                    return true
+                }
+                return super.performEditorAction(editorAction)
             }
 
             override fun finishComposingText(): Boolean {

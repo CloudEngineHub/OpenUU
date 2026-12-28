@@ -110,3 +110,117 @@ internal fun resolveContextMenuShortcut(menuId: Int, isMacHost: Boolean): Pair<I
         else -> null
     }
 }
+
+/**
+ * Decides whether `View.dispatchKeyEventPreIme` should intercept a physical keyboard event
+ * before Android's `ImeInputStage` (`InputMethodService.onKeyDown` / `onKeyUp`).
+ *
+ * CRITICAL: Never intercept `KeyEvent.ACTION_DOWN` in `dispatchKeyEventPreIme`!
+ * On Android tablets with an external keyboard, Chinese IMEs (Sogou, Baidu, iFlytek, WeType,
+ * Huawei Celia, Xiaomi, Samsung, Gboard, etc.) frequently hold uncommitted Pinyin letters inside
+ * the IME's own candidate window without setting a composing span on the target `EditText`.
+ * Intercepting `ACTION_DOWN` pre-IME steals `Space` (candidate selection), `Backspace` (Pinyin
+ * deletion), `Enter` (English commit), `Esc`, `Arrows`, and `Ctrl+Space` before the IME sees them.
+ *
+ * Only intercept `KeyEvent.ACTION_UP` pre-IME when the key's `ACTION_DOWN` was already declined
+ * by the IME and tracked as forwarded to the remote host, guaranteeing balanced key-up delivery.
+ */
+internal fun shouldReleaseTrackedKeyPreIme(action: Int, isKeyTracked: Boolean): Boolean {
+    return action == android.view.KeyEvent.ACTION_UP && isKeyTracked
+}
+
+internal data class SentinelBufferDiff(
+    val composingPreview: String,
+    val isComposing: Boolean,
+    val commitDelta: String,
+    val backspaceCount: Int,
+    val nextCommittedPrefixLen: Int,
+    val shouldResetToSentinel: Boolean
+)
+
+/**
+ * Evaluates the current `DirectRemoteImeEditText` text buffer (`IME_SENTINEL` + any IME edits)
+ * without mutating `Editable` while an inline composing span (`[compStart, compEnd)`) is active.
+ */
+internal fun evaluateSentinelBufferDiff(
+    rawText: String,
+    compStart: Int,
+    compEnd: Int,
+    committedPrefixLen: Int,
+    sentinelChar: Char = '\u200B',
+    sentinelLen: Int = 4
+): SentinelBufferDiff {
+    val expectedSentinel = sentinelChar.toString().repeat(sentinelLen)
+    if (compStart >= 0 && compEnd > compStart && compEnd <= rawText.length) {
+        val preview = buildString {
+            for (i in compStart until compEnd) {
+                val ch = rawText[i]
+                if (ch != sentinelChar) append(ch)
+            }
+        }
+        val prefixCommitted = buildString {
+            for (i in 0 until compStart) {
+                val ch = rawText[i]
+                if (ch != sentinelChar) append(ch)
+            }
+        }
+        val safePrevLen = committedPrefixLen.coerceIn(0, prefixCommitted.length)
+        val delta = if (prefixCommitted.length > safePrevLen) {
+            prefixCommitted.substring(safePrevLen)
+        } else {
+            ""
+        }
+        return SentinelBufferDiff(
+            composingPreview = preview,
+            isComposing = true,
+            commitDelta = delta,
+            backspaceCount = 0,
+            nextCommittedPrefixLen = prefixCommitted.length,
+            shouldResetToSentinel = false
+        )
+    }
+
+    var sentinelCount = 0
+    val committed = StringBuilder()
+    for (ch in rawText) {
+        if (ch == sentinelChar) sentinelCount++ else committed.append(ch)
+    }
+    val committedStr = committed.toString()
+
+    if (committedStr.isNotEmpty()) {
+        val delta = if (committedPrefixLen in 1..committedStr.length) {
+            committedStr.substring(committedPrefixLen)
+        } else {
+            committedStr
+        }
+        return SentinelBufferDiff(
+            composingPreview = "",
+            isComposing = false,
+            commitDelta = delta,
+            backspaceCount = 0,
+            nextCommittedPrefixLen = 0,
+            shouldResetToSentinel = true
+        )
+    }
+
+    if (sentinelCount < sentinelLen) {
+        val deletes = (sentinelLen - sentinelCount).coerceIn(1, 8)
+        return SentinelBufferDiff(
+            composingPreview = "",
+            isComposing = false,
+            commitDelta = "",
+            backspaceCount = deletes,
+            nextCommittedPrefixLen = 0,
+            shouldResetToSentinel = true
+        )
+    }
+
+    return SentinelBufferDiff(
+        composingPreview = "",
+        isComposing = false,
+        commitDelta = "",
+        backspaceCount = 0,
+        nextCommittedPrefixLen = 0,
+        shouldResetToSentinel = rawText != expectedSentinel
+    )
+}

@@ -23,6 +23,7 @@ struct RemoteWorkspaceContainer: View {
     @State private var pendingAutoImeFallbackTask: Task<Void, Never>?
     @State private var imeRequested = false
     @State private var imeRequestSeq: Int = 0
+    @State private var hardwareFocusRequestSeq: Int = 0
     @State private var isIMEEditing = false
     @State private var imeComposingPreview = ""
     @State private var hasHardwareKeyboard = (GCKeyboard.coalesced != nil)
@@ -87,7 +88,10 @@ struct RemoteWorkspaceContainer: View {
     }
 
     private var isKeyboardUIActive: Bool {
-        showFloatingInputBar || showAuxKeyPanel || imeRequested || (!hasHardwareKeyboard && isIMEEditing) || systemKeyboardHeightPt > 0
+        showFloatingInputBar
+            || showAuxKeyPanel
+            || imeRequested
+            || (!hasHardwareKeyboard && (isIMEEditing || systemKeyboardHeightPt > 0))
     }
 
     private var showPortraitBottomDock: Bool {
@@ -95,7 +99,7 @@ struct RemoteWorkspaceContainer: View {
     }
 
     private var canvasBottomOccludedPt: CGFloat {
-        guard isKeyboardUIActive else { return 0 }
+        guard isKeyboardUIActive || systemKeyboardHeightPt > 0 else { return 0 }
         let dockPt: CGFloat = showPortraitBottomDock ? 44 : 0
         return max(0, systemKeyboardHeightPt + floatingOverlayHeightPt - dockPt)
     }
@@ -247,6 +251,11 @@ struct RemoteWorkspaceContainer: View {
                                     viewModel.manualFullscreen.toggle()
                                 }
                             },
+                            onHardwareFocusRequested: {
+                                if shouldCaptureHardwareKeyboard {
+                                    hardwareFocusRequestSeq += 1
+                                }
+                            },
                             onSingleLeftTap: { tappedNorm in
                                 lastTapFocusNormY = min(max(tappedNorm.y, 0), 1)
                                 if viewModel.autoImeOnIBeam && !hasHardwareKeyboard && !viewModel.isRemoteAndroidHost {
@@ -266,6 +275,7 @@ struct RemoteWorkspaceContainer: View {
                             imeRequested: imeRequested && viewModel.floatingImeDirectMode,
                             imeRequestSeq: imeRequestSeq,
                             hardwareCaptureActive: shouldCaptureHardwareKeyboard && !useVisibleFloatingField,
+                            hardwareFocusRequestSeq: hardwareFocusRequestSeq,
                             onCommitText: { text in
                                 viewModel.handleDirectIMEInput(text)
                             },
@@ -653,9 +663,18 @@ struct RemoteWorkspaceContainer: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in
             hasHardwareKeyboard = (GCKeyboard.coalesced != nil)
+            if hasHardwareKeyboard {
+                hardwareFocusRequestSeq += 1
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in
             hasHardwareKeyboard = (GCKeyboard.coalesced != nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            hasHardwareKeyboard = (GCKeyboard.coalesced != nil)
+            if shouldCaptureHardwareKeyboard {
+                hardwareFocusRequestSeq += 1
+            }
         }
         .sheet(isPresented: appSwitcherSheetBinding) {
             RemoteAppSwitcherSheet(viewModel: viewModel)
@@ -2991,6 +3010,7 @@ private struct DirectRemoteIMEHost: UIViewRepresentable {
     let imeRequested: Bool
     let imeRequestSeq: Int
     let hardwareCaptureActive: Bool
+    let hardwareFocusRequestSeq: Int
     let onCommitText: (String) -> Void
     let onBackspace: (Bool) -> Void
     let onReturnKey: () -> Void
@@ -3020,7 +3040,8 @@ private struct DirectRemoteIMEHost: UIViewRepresentable {
             }
         } else if shouldBeFirstResponder {
             uiView.wasRequested = true
-            if !uiView.isFirstResponder {
+            if !uiView.isFirstResponder || uiView.lastHardwareFocusSeq != hardwareFocusRequestSeq {
+                uiView.lastHardwareFocusSeq = hardwareFocusRequestSeq
                 DispatchQueue.main.async {
                     if uiView.window != nil && !uiView.isFirstResponder {
                         _ = uiView.becomeFirstResponder()
@@ -3066,8 +3087,10 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     var onEditingStateChanged: ((Bool) -> Void)?
 
     var lastShownSeq: Int = -1
+    var lastHardwareFocusSeq: Int = -1
     var wasRequested: Bool = false
     private var internalMutation: Bool = false
+    private var deferredResetScheduled: Bool = false
     private var committedPrefixLength: Int = 0
     private var activeHardwarePresses: [UIKeyboardHIDUsage: (keyCode: UInt32, mods: UInt32)] = [:]
 
@@ -3120,17 +3143,28 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
             emitMarkedPreview()
             return
         }
+        flushCommittedTextIfIdle(allowImmediateReset: true)
         resetToSentinel()
         onBackspace?(false)
     }
 
-    private static func mapSpecialHIDUsage(_ usage: UIKeyboardHIDUsage) -> UInt32? {
+    private static func mapSpecialHIDUsage(_ usage: UIKeyboardHIDUsage, modifiers: UInt32) -> UInt32? {
+        let hasNonShiftModifier = (modifiers & (MacModifiers.command | MacModifiers.control | MacModifiers.option)) != 0
         switch usage {
-        case .keyboardReturnOrEnter, .keypadEnter: return MacKeyCodes.returnKey
-        case .keyboardSpacebar: return MacKeyCodes.space
+        // Plain Space, Backspace, and unmodified Return MUST pass through `super.pressesBegan` so
+        // iPadOS IMEs (including third-party WeChat/Sogou/Baidu IMEs and System Wubi/Cangjie that hold
+        // uncommitted letters in their candidate bar with `markedTextRange == nil`) can select candidates
+        // on Space, delete IME letters on Backspace, and commit English letters on Return. When idle,
+        // UIKit inserts `" "` (mapped to `MacKeyCodes.space`), calls `deleteBackward()`, or calls
+        // `textFieldShouldReturn(_:)`. Modifier chords (`⌘Space`, `⌥⌫`, `⌘⌫`, `⇧⏎`, `⌘⏎`) still forward directly.
+        case .keyboardSpacebar:
+            return hasNonShiftModifier ? MacKeyCodes.space : nil
+        case .keyboardDeleteOrBackspace:
+            return hasNonShiftModifier ? MacKeyCodes.delete : nil
+        case .keyboardReturnOrEnter, .keypadEnter:
+            return modifiers != 0 ? MacKeyCodes.returnKey : nil
         case .keyboardEscape: return MacKeyCodes.escape
         case .keyboardTab: return MacKeyCodes.tab
-        case .keyboardDeleteOrBackspace: return MacKeyCodes.delete
         case .keyboardDeleteForward: return MacKeyCodes.forwardDelete
         case .keyboardLeftArrow: return MacKeyCodes.left
         case .keyboardRightArrow: return MacKeyCodes.right
@@ -3238,7 +3272,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
             if key.modifierFlags.contains(.command) { mods |= MacModifiers.command }
             let explicitMods: UInt32? = mods != 0 ? mods : nil
 
-            if let special = Self.mapSpecialHIDUsage(key.keyCode) {
+            if let special = Self.mapSpecialHIDUsage(key.keyCode, modifiers: mods) {
                 resetToSentinel()
                 let isRepeat = activeHardwarePresses[key.keyCode] != nil
                 activeHardwarePresses[key.keyCode] = (special, mods)
@@ -3300,6 +3334,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
         if markedTextRange != nil {
             return true
         }
+        flushCommittedTextIfIdle(allowImmediateReset: true)
         resetToSentinel()
         onReturnKey?()
         return false
@@ -3311,7 +3346,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
-        flushCommittedTextIfIdle(allowReset: true)
+        flushCommittedTextIfIdle(allowImmediateReset: true)
         onComposingPreview?("")
         onEditingStateChanged?(false)
     }
@@ -3341,11 +3376,24 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
         textInputMode?.primaryLanguage == "dictation"
     }
 
+    private func scheduleDeferredSentinelReset() {
+        guard !deferredResetScheduled else { return }
+        deferredResetScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.deferredResetScheduled = false
+            guard !self.isDictatingNow(), self.markedTextRange == nil else { return }
+            self.flushCommittedTextIfIdle(allowImmediateReset: true)
+        }
+    }
+
     override func unmarkText() {
         super.unmarkText()
         // UIKit does NOT fire `.editingChanged` when `unmarkText()` commits marked text without changing
-        // `text` (used by iOS Dictation and third-party voice IMEs). Flush any newly unmarked text now.
-        flushCommittedTextIfIdle(allowReset: !isDictatingNow())
+        // `text` (used by iOS Dictation and voice/Pinyin IMEs). Stream newly committed text immediately
+        // without mutating `self.text` mid-keystroke (so multi-character partial Pinyin commits that call
+        // `setMarkedText` immediately after `unmarkText` are never interrupted by `UITextInputDelegate`).
+        flushCommittedTextIfIdle(allowImmediateReset: false)
     }
 
     override func insertDictationResult(_ dictationResult: [UIDictationPhrase]) {
@@ -3354,17 +3402,17 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
             onComposingPreview?("")
             onCommitText?(phrase)
             if !isDictatingNow() {
-                resetToSentinel()
+                scheduleDeferredSentinelReset()
             }
             return
         }
         super.insertDictationResult(dictationResult)
-        flushCommittedTextIfIdle(allowReset: !isDictatingNow())
+        flushCommittedTextIfIdle(allowImmediateReset: false)
     }
 
     @objc private func handleInputModeDidChange() {
         guard !isDictatingNow() else { return }
-        flushCommittedTextIfIdle(allowReset: true)
+        flushCommittedTextIfIdle(allowImmediateReset: true)
     }
 
     private func emitMarkedPreview() {
@@ -3377,12 +3425,26 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     }
 
     @objc private func handleEditingChanged() {
-        flushCommittedTextIfIdle(allowReset: !isDictatingNow())
+        flushCommittedTextIfIdle(allowImmediateReset: false)
     }
 
-    private func flushCommittedTextIfIdle(allowReset: Bool) {
+    private func flushCommittedTextIfIdle(allowImmediateReset: Bool) {
         guard !internalMutation else { return }
-        if markedTextRange != nil {
+        if let range = markedTextRange {
+            // Stream any newly committed prefix before `markedTextRange` (e.g. partial Pinyin candidate commit)
+            // without mutating `self.text` while composition continues.
+            if let prefixRange = textRange(from: beginningOfDocument, to: range.start) {
+                let prefixRaw = (text(in: prefixRange) ?? "").replacingOccurrences(of: "\u{200B}", with: "")
+                if prefixRaw.count > committedPrefixLength {
+                    let delta = String(prefixRaw.dropFirst(committedPrefixLength))
+                    committedPrefixLength = prefixRaw.count
+                    if !delta.isEmpty {
+                        onCommitText?(delta)
+                    }
+                } else if prefixRaw.count < committedPrefixLength {
+                    committedPrefixLength = prefixRaw.count
+                }
+            }
             emitMarkedPreview()
             return
         }
@@ -3400,7 +3462,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
         }
 
         if !committed.isEmpty {
-            if allowReset {
+            if allowImmediateReset {
                 let pending: String
                 if committedPrefixLength > 0 && committed.count >= committedPrefixLength {
                     pending = String(committed.dropFirst(committedPrefixLength))
@@ -3412,8 +3474,6 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
                     onCommitText?(pending)
                 }
             } else {
-                // During active iOS Dictation, avoid mutating `self.text` (which aborts UIDictationController);
-                // stream only the newly appended suffix and reset once dictation ends.
                 if committed.count > committedPrefixLength {
                     let delta = String(committed.dropFirst(committedPrefixLength))
                     committedPrefixLength = committed.count
@@ -3421,16 +3481,23 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
                         onCommitText?(delta)
                     }
                 } else if committed.count < committedPrefixLength {
-                    let deletes = min(max(committedPrefixLength - committed.count, 1), 8)
-                    committedPrefixLength = committed.count
-                    for idx in 0..<deletes {
-                        onBackspace?(idx > 0 || deletes > 1)
+                    if isDictatingNow() {
+                        let deletes = min(max(committedPrefixLength - committed.count, 1), 8)
+                        committedPrefixLength = committed.count
+                        for idx in 0..<deletes {
+                            onBackspace?(idx > 0 || deletes > 1)
+                        }
+                    } else {
+                        committedPrefixLength = committed.count
                     }
+                }
+                if !isDictatingNow() {
+                    scheduleDeferredSentinelReset()
                 }
             }
         } else if sentinelCount < 4 {
             let deletes = min(max(4 - sentinelCount, 1), 8)
-            if allowReset {
+            if allowImmediateReset || !isDictatingNow() {
                 resetToSentinel()
             } else {
                 committedPrefixLength = 0
@@ -3438,7 +3505,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
             for idx in 0..<deletes {
                 onBackspace?(idx > 0 || deletes > 1)
             }
-        } else if allowReset && raw != Self.sentinel {
+        } else if allowImmediateReset && raw != Self.sentinel {
             resetToSentinel()
         }
     }

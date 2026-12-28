@@ -158,4 +158,85 @@ class AndroidRemoteInputMapperTest {
             0.01f
         )
     }
+
+    @Test
+    fun shouldReleaseTrackedKeyPreIme_neverInterceptsActionDownBeforeIme() {
+        // ACTION_DOWN must NEVER be intercepted pre-IME so external-keyboard Chinese IMEs
+        // receive Space (candidate selection) and Backspace (Pinyin deletion) first.
+        assertFalse(shouldReleaseTrackedKeyPreIme(android.view.KeyEvent.ACTION_DOWN, isKeyTracked = false))
+        assertFalse(shouldReleaseTrackedKeyPreIme(android.view.KeyEvent.ACTION_DOWN, isKeyTracked = true))
+
+        // Untracked ACTION_UP (where ACTION_DOWN was consumed by the IME) must also pass to the IME.
+        assertFalse(shouldReleaseTrackedKeyPreIme(android.view.KeyEvent.ACTION_UP, isKeyTracked = false))
+
+        // Tracked ACTION_UP (where ACTION_DOWN was declined by IME and sent to Host) releases cleanly.
+        assertTrue(shouldReleaseTrackedKeyPreIme(android.view.KeyEvent.ACTION_UP, isKeyTracked = true))
+    }
+
+    @Test
+    fun evaluateSentinelBufferDiff_handlesChineseCompositionBackspaceAndPartialCommits() {
+        val sentinel = "\u200B\u200B\u200B\u200B"
+
+        // 1. Typing Pinyin "ni" with inline composing span [4, 6): preview shown, zero remote commit/backspace
+        val compNi = evaluateSentinelBufferDiff(
+            rawText = "${sentinel}ni",
+            compStart = 4,
+            compEnd = 6,
+            committedPrefixLen = 0
+        )
+        assertTrue(compNi.isComposing)
+        assertEquals("ni", compNi.composingPreview)
+        assertEquals("", compNi.commitDelta)
+        assertEquals(0, compNi.backspaceCount)
+        assertFalse(compNi.shouldResetToSentinel)
+
+        // 2. Deleting last Pinyin letter ("n" -> "") leaves intact 4-char sentinel: zero remote Backspace!
+        val clearedComp = evaluateSentinelBufferDiff(
+            rawText = sentinel,
+            compStart = -1,
+            compEnd = -1,
+            committedPrefixLen = 0
+        )
+        assertFalse(clearedComp.isComposing)
+        assertEquals("", clearedComp.commitDelta)
+        assertEquals(0, clearedComp.backspaceCount)
+        assertFalse(clearedComp.shouldResetToSentinel)
+
+        // 3. Partial commit ("你" committed before active composing span "hao" at [5, 8)):
+        // streams "你" immediately without resetting Editable mid-composition, then streams only "好" on completion!
+        val partialCommit = evaluateSentinelBufferDiff(
+            rawText = "${sentinel}你hao",
+            compStart = 5,
+            compEnd = 8,
+            committedPrefixLen = 0
+        )
+        assertTrue(partialCommit.isComposing)
+        assertEquals("hao", partialCommit.composingPreview)
+        assertEquals("你", partialCommit.commitDelta)
+        assertEquals(1, partialCommit.nextCommittedPrefixLen)
+        assertFalse(partialCommit.shouldResetToSentinel)
+
+        val finalCommit = evaluateSentinelBufferDiff(
+            rawText = "${sentinel}你好",
+            compStart = -1,
+            compEnd = -1,
+            committedPrefixLen = partialCommit.nextCommittedPrefixLen
+        )
+        assertFalse(finalCommit.isComposing)
+        assertEquals("好", finalCommit.commitDelta)
+        assertEquals(0, finalCommit.backspaceCount)
+        assertEquals(0, finalCommit.nextCommittedPrefixLen)
+        assertTrue(finalCommit.shouldResetToSentinel)
+
+        // 4. Idle Backspace deleting 1 sentinel char -> emits 1 remote Backspace and resets sentinel
+        val idleDelete = evaluateSentinelBufferDiff(
+            rawText = "\u200B\u200B\u200B",
+            compStart = -1,
+            compEnd = -1,
+            committedPrefixLen = 0
+        )
+        assertEquals("", idleDelete.commitDelta)
+        assertEquals(1, idleDelete.backspaceCount)
+        assertTrue(idleDelete.shouldResetToSentinel)
+    }
 }

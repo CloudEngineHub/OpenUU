@@ -4,6 +4,34 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.13.1-exp.2] - 2026-12-28 (Beta Pre-release)
+
+### English
+
+**Fixed tablet external keyboard Chinese IME candidate selection (`Space`) and Pinyin deletion (`Backspace`) across Android and iPadOS so IME keys are no longer leaked directly to the remote host, plus multi-word partial composition commits and includes all `v0.13.1-exp.1` updates.**
+
+#### 1. Tablet External Keyboard Chinese IME Fix (Android & iPadOS)
+- **Android Post-IME Physical Key Routing (`DirectRemoteImeEditText`, `AndroidRemoteInputMapper`).** Stopped intercepting `ACTION_DOWN` in `dispatchKeyEventPreIme` before Android's `ImeInputStage`, allowing external-keyboard Chinese IMEs (Sogou, Baidu, iFlytek, WeType, Huawei Celia, Xiaomi, Samsung, Gboard) that maintain Pinyin in their own floating candidate bar without setting a composing span to receive `Space` (candidate selection), `1..9`, `Backspace` (Pinyin deletion), `Enter` (English commit), `Esc`, `Arrows`, and `Shift` / `Ctrl+Space` first. Unconsumed keys fall through cleanly to `dispatchKeyEvent` (`ViewPostImeInputStage`) for remote forwarding, orphan post-IME `ACTION_UP` events are absorbed without losing focus, and `beginBatchEdit` / `endBatchEdit` + incremental prefix diffing (`evaluateSentinelBufferDiff`) support multi-character partial commits without resetting `Editable` mid-composition.
+- **iPadOS Hardware Keyboard IME Pass-Through & Deferred Sentinel Reset (`DirectRemoteIMETextField`, `MobileRemoteCanvasView`).** Stopped intercepting plain `Space`, `Backspace`, and unmodified `Return` in `pressesBegan` when `markedTextRange == nil`, routing them through `super.pressesBegan` so third-party iPadOS keyboards (WeType, Sogou, Baidu, iFlytek) and System Wubi / Cangjie can select candidates on `Space`, delete letters on `Backspace`, and commit English letters on `Return` (while idle `Space` / `Backspace` / `Return` and modifier chords like `⌘Space`, `⌥⌫`, `⌘⌫`, `⇧⏎`, `⌘⏎` continue forwarding to the remote host). Deferred sentinel resets asynchronously off the `UITextInput` callback stack so partial multi-character Pinyin commits are never interrupted, and ensured canvas taps / trackpad clicks immediately restore hardware keyboard responder focus.
+
+#### 2. Includes All `v0.13.1-exp.1` Updates
+- **Mobile Floating Input Box & Decoupled Virtual Shortcut Drawer ([#106](https://github.com/onekb/OpenUU/issues/106)).** Translucent Floating Input Capsule (`Box` ⇄ `Direct` switch) decoupled from `Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / Arrows / F1–F12` drawer without squashing the remote video canvas.
+- **Automatic Keyboard Popup on Remote Text Input Click (`I`-Beam Cursor).** Post-click Host cursor confirmation (`+45 ms` / `+85–100 ms` re-sampling on macOS & Windows) and zero-false-trigger mobile auto-IME popup.
+- **5-Minute Background / Screen-Off Keep-Alive & In-Place Auto-Reconnect.** Keeps active controller sessions alive for up to 5 minutes in the background or screen-off, then auto-suspends and reconnects in place on wake/foreground.
+
+### 简体中文
+
+**修复平板外接键盘（Android 平板与 iPadOS）输入法无法按空格选字、按退格键无法删除拼音字母而是直接透传到被控端的问题，优化长句分段选词体验，并包含 `v0.13.1-exp.1` 全部更新。**
+
+#### 1. 平板外接实体键盘中文输入法选字与退格修复（Android & iPadOS）
+- **Android 输入法优先分发与分段选词保护（`DirectRemoteImeEditText`、`AndroidRemoteInputMapper`）。** 移除 `dispatchKeyEventPreIme` 对 `ACTION_DOWN` 的前置抢占，使搜狗、百度、讯飞、微信输入法、小艺、小米/三星系统输入法及 Gboard 在外接键盘候选条模式下优先接收 `Space`（空格选字）、`1..9` 选词、`Backspace`（退格删拼音）、`Enter`（回车上屏英文）、`Esc`、方向键及 `Shift` / `Ctrl+Space` 中英文切换；仅当输入法未消费按键时才在 `dispatchKeyEvent`（`ViewPostImeInputStage`）透传至被控端，并自动吸收输入法选字后遗留的孤立 `ACTION_UP` 防止焦点跳出。新增 `beginBatchEdit` / `endBatchEdit` 批处理保护与增量前缀上屏（`evaluateSentinelBufferDiff`），长句分段选词时不再中途重置文本框。
+- **iPadOS 外接键盘候选流放行与异步哨兵复位（`DirectRemoteIMETextField`、`MobileRemoteCanvasView`）。** 在 `markedTextRange == nil` 时不再于 `pressesBegan` 提前拦截普通 `Space`、`Backspace` 与无修饰 `Return`，统一交由 `super.pressesBegan` 进入系统五笔/仓颉及微信、搜狗、百度等第三方输入法完成空格选字、退格删码与回车上屏（空闲状态下仍正常向被控端发送空格、退格与回车，`⌘Space`、`⌥⌫`、`⌘⌫`、`⇧⏎`、`⌘⏎` 等组合键保持精确修饰键透传）；改为增量前缀即时上屏并在下一 RunLoop 空闲时异步复位哨兵文本，避免打断多字拼音连续选词，同时触屏轻点或妙控键盘触控板点击画布时自动恢复外接键盘焦点。
+
+#### 2. 包含 `v0.13.1-exp.1` 全部更新
+- **移动端悬浮浮动输入框与虚拟快捷键抽屉解耦（[#106](https://github.com/onekb/OpenUU/issues/106)）。** 半透明悬浮输入胶囊（`浮动框` ⇄ `直通` 一键切换），独立展开/收起虚拟功能键面板，呼出键盘不再纵向挤压远端画面。
+- **点击远端输入框（`I` 字光标）自动弹出输入法。** 被控端（macOS & Windows）点击后延迟重采样确认 `ibeam` 光标，手机端精准防误触自动呼出软键盘。
+- **全平台切后台 / 息屏 5 分钟临时保活与原位自动重连。** 切后台或息屏保持连接最多 5 分钟，超时节能暂挂，切回前台或亮屏后在原工作区/代理窗口无感恢复重连。
+
 ## [v0.13.1-exp.1] - 2026-12-27 (Beta Pre-release)
 
 ### English

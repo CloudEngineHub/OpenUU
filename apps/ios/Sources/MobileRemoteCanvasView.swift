@@ -28,6 +28,7 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
     let onGestureBadgeChanged: (String?) -> Void
     let onToggleKeyboard: () -> Void
     let onToggleToolbar: () -> Void
+    var onHardwareFocusRequested: (() -> Void)? = nil
     var onSingleLeftTap: ((CGPoint) -> Void)? = nil
     var onCancelPendingTap: (() -> Void)? = nil
 
@@ -98,6 +99,7 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
         view.onGestureBadgeChanged = onGestureBadgeChanged
         view.onToggleKeyboard = onToggleKeyboard
         view.onToggleToolbar = onToggleToolbar
+        view.onHardwareFocusRequested = onHardwareFocusRequested
         view.onSingleLeftTap = onSingleLeftTap
         view.onCancelPendingTap = onCancelPendingTap
     }
@@ -423,6 +425,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
     var onGestureBadgeChanged: ((String?) -> Void)?
     var onToggleKeyboard: (() -> Void)?
     var onToggleToolbar: (() -> Void)?
+    var onHardwareFocusRequested: (() -> Void)?
     var onSingleLeftTap: ((CGPoint) -> Void)?
     var onCancelPendingTap: (( ) -> Void)?
     private var imeBottomOccludedPt: CGFloat = 0
@@ -1178,6 +1181,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
         dispatchMouse(nx: target.x, ny: target.y, type: 0, button: 0, clickCount: 0)
         dispatchMouse(nx: target.x, ny: target.y, type: 1, button: 0, clickCount: clickCount)
         dispatchMouse(nx: target.x, ny: target.y, type: 2, button: 0, clickCount: clickCount)
+        onHardwareFocusRequested?()
         if clickCount == 1 {
             onSingleLeftTap?(target)
         } else {
@@ -1577,6 +1581,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
             isHardwarePointerActive = true
             cursorOverlayView.isHidden = true
         }
+        onHardwareFocusRequested?()
 
         let button = resolvePointerButton(from: event)
         let now = CFAbsoluteTimeGetCurrent()
