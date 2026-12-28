@@ -41,6 +41,9 @@ struct ActiveProxyWindow {
     gtk_win: gtk4::Window,
     main_picture: gtk4::Picture,
     popup_fixed: gtk4::Fixed,
+    reconnect_overlay: gtk4::Box,
+    reconnect_spinner: gtk4::Spinner,
+    reconnect_label: gtk4::Label,
     telemetry_label: gtk4::Label,
     quality_dd: gtk4::DropDown,
     host_screen_btn: gtk4::ToggleButton,
@@ -67,6 +70,14 @@ pub struct SessionWindowController {
     proxy_windows: RefCell<HashMap<u32, ActiveProxyWindow>>,
     cached_apps: RefCell<Vec<RemoteAppSummary>>,
     link_badge_text: RefCell<String>,
+    opened_bundles: RefCell<HashMap<String, u32>>,
+    has_ever_connected: Cell<bool>,
+    is_reconnecting: Cell<bool>,
+    reconnect_scheduled: Cell<bool>,
+    reconnect_attempt: Cell<u32>,
+    screen_locked: Cell<bool>,
+    screen_locked_since_ms: Cell<i64>,
+    pending_reconnect_on_unlock: Cell<bool>,
 }
 
 impl SessionWindowController {
@@ -144,6 +155,14 @@ impl SessionWindowController {
             proxy_windows: RefCell::new(HashMap::new()),
             cached_apps: RefCell::new(Vec::new()),
             link_badge_text: RefCell::new("LAN".to_string()),
+            opened_bundles: RefCell::new(HashMap::new()),
+            has_ever_connected: Cell::new(false),
+            is_reconnecting: Cell::new(false),
+            reconnect_scheduled: Cell::new(false),
+            reconnect_attempt: Cell::new(0),
+            screen_locked: Cell::new(false),
+            screen_locked_since_ms: Cell::new(0),
+            pending_reconnect_on_unlock: Cell::new(false),
         });
 
         {
@@ -155,6 +174,10 @@ impl SessionWindowController {
         {
             let c = ctrl.clone();
             full_desktop_btn.connect_clicked(move |_| {
+                c.opened_bundles.borrow_mut().insert(
+                    crate::models::FULL_DESKTOP_BUNDLE_ID.to_string(),
+                    FULL_DESKTOP_WINDOW_ID,
+                );
                 c.session.start_full_desktop();
                 c.ensure_proxy_window(
                     FULL_DESKTOP_WINDOW_ID,
@@ -184,10 +207,14 @@ impl SessionWindowController {
             });
         }
 
-        // Periodic local->remote clipboard sync timer while session is connected
+        // Periodic local->remote clipboard sync & 5-minute screen-lock/blank keepalive timer
         {
             let c = ctrl.clone();
             glib::timeout_add_local(Duration::from_millis(900), move || {
+                if c.session.is_closed() {
+                    return glib::ControlFlow::Break;
+                }
+                c.poll_screen_lock_and_keepalive();
                 if !c.session.is_connected() {
                     return glib::ControlFlow::Continue;
                 }
@@ -218,6 +245,30 @@ impl SessionWindowController {
         match evt {
             SessionUiEvent::StatusChanged(msg) => {
                 self.status_banner.set_text(&msg);
+                if msg == "Connected" {
+                    let was_reconnecting = self.has_ever_connected.get() && self.is_reconnecting.get();
+                    self.has_ever_connected.set(true);
+                    self.is_reconnecting.set(false);
+                    self.reconnect_scheduled.set(false);
+                    self.reconnect_attempt.set(0);
+                    self.pending_reconnect_on_unlock.set(false);
+                    self.set_all_proxy_reconnecting(false, "");
+                    if was_reconnecting {
+                        let bundles: Vec<(String, u32)> = self
+                            .opened_bundles
+                            .borrow()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), *v))
+                            .collect();
+                        for (bid, wid) in bundles {
+                            if bid == crate::models::FULL_DESKTOP_BUNDLE_ID {
+                                self.session.start_full_desktop();
+                            } else {
+                                self.session.start_app_window(&bid, wid);
+                            }
+                        }
+                    }
+                }
             }
             SessionUiEvent::AppsUpdated(apps) => {
                 let running_cnt = apps.iter().filter(|a| !a.is_installed_only).count();
@@ -339,9 +390,40 @@ impl SessionWindowController {
                 self.status_banner.set_text(&msg);
             }
             SessionUiEvent::Disconnected(reason) => {
-                self.status_banner
-                    .set_text(&format!("{}: {reason}", tr("连接已断开", "Disconnected")));
-                self.shutdown_proxy_windows(false);
+                if self.session.is_closed() || !self.has_ever_connected.get() {
+                    self.status_banner
+                        .set_text(&format!("{}: {reason}", tr("连接已断开", "Disconnected")));
+                    self.shutdown_proxy_windows(false);
+                    return;
+                }
+                let is_auth_err = reason.contains("设备代码不存在或访问密码错误");
+                if is_auth_err {
+                    self.status_banner
+                        .set_text(&format!("{}: {reason}", tr("鉴权失败", "Authentication failed")));
+                    self.set_all_proxy_reconnecting(true, &reason);
+                    return;
+                }
+                let msg = if self.session.is_suspended() {
+                    tr(
+                        "息屏/锁屏满 5 分钟已暂挂，解锁唤醒后自动重连…",
+                        "Paused after 5 min screen-lock, resuming on unlock…",
+                    )
+                    .to_string()
+                } else {
+                    format!(
+                        "{} {}…",
+                        tr("正在自动重连至", "Reconnecting to"),
+                        self.display_target
+                    )
+                };
+                self.is_reconnecting.set(true);
+                self.status_banner.set_text(&msg);
+                self.set_all_proxy_reconnecting(true, &msg);
+                if self.screen_locked.get() || self.session.is_suspended() {
+                    self.pending_reconnect_on_unlock.set(true);
+                } else {
+                    self.schedule_auto_reconnect();
+                }
             }
         }
     }
@@ -444,6 +526,9 @@ impl SessionWindowController {
                 if is_installed {
                     let _ = c.session.bridge().send_app_action(0, &bundle_id, 0, 0);
                 }
+                c.opened_bundles
+                    .borrow_mut()
+                    .insert(bundle_id.clone(), primary_wid);
                 c.session.start_app_window(&bundle_id, primary_wid);
             });
 
@@ -735,6 +820,25 @@ impl SessionWindowController {
         popup_fixed.set_can_target(false);
         overlay.add_overlay(&popup_fixed);
 
+        let reconnect_overlay = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        reconnect_overlay.set_halign(gtk4::Align::Center);
+        reconnect_overlay.set_valign(gtk4::Align::Center);
+        reconnect_overlay.set_margin_top(18);
+        reconnect_overlay.set_margin_bottom(18);
+        reconnect_overlay.set_margin_start(22);
+        reconnect_overlay.set_margin_end(22);
+        reconnect_overlay.add_css_class("osd");
+        let reconnect_spinner = gtk4::Spinner::new();
+        reconnect_spinner.set_size_request(26, 26);
+        let reconnect_label = gtk4::Label::new(Some(tr("正在自动重连…", "Reconnecting…")));
+        reconnect_overlay.append(&reconnect_spinner);
+        reconnect_overlay.append(&reconnect_label);
+        reconnect_overlay.set_visible(self.is_reconnecting.get());
+        if self.is_reconnecting.get() {
+            reconnect_spinner.set_spinning(true);
+        }
+        overlay.add_overlay(&reconnect_overlay);
+
         gtk_win.set_child(Some(&overlay));
 
         let logical_size = Rc::new(Cell::new((init_w.max(1.0), init_h.max(1.0))));
@@ -779,12 +883,22 @@ impl SessionWindowController {
             let dec = self.session.decoder_for(window_id);
             let rx = dec.frame_receiver();
             let pic_weak = main_picture.downgrade();
+            let ov_weak = reconnect_overlay.downgrade();
+            let sp_weak = reconnect_spinner.downgrade();
             let log_cell = logical_size.clone();
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(frame) = rx.recv().await {
                     let Some(pic) = pic_weak.upgrade() else {
                         break;
                     };
+                    if let Some(ov) = ov_weak.upgrade() {
+                        if ov.is_visible() {
+                            ov.set_visible(false);
+                            if let Some(sp) = sp_weak.upgrade() {
+                                sp.set_spinning(false);
+                            }
+                        }
+                    }
                     if frame.logical_width > 0 && frame.logical_height > 0 {
                         log_cell.set((frame.logical_width as f32, frame.logical_height as f32));
                     }
@@ -856,6 +970,11 @@ impl SessionWindowController {
                     removed.im_ctx.focus_out();
                     removed.im_ctx.set_client_widget(None::<&gtk4::Widget>);
                 }
+                if window_id == FULL_DESKTOP_WINDOW_ID {
+                    c.opened_bundles
+                        .borrow_mut()
+                        .remove(crate::models::FULL_DESKTOP_BUNDLE_ID);
+                }
                 c.session.stop_window(window_id);
                 glib::Propagation::Proceed
             });
@@ -868,6 +987,9 @@ impl SessionWindowController {
                 gtk_win: gtk_win.clone(),
                 main_picture,
                 popup_fixed,
+                reconnect_overlay,
+                reconnect_spinner,
+                reconnect_label,
                 telemetry_label,
                 quality_dd,
                 host_screen_btn,
@@ -1283,6 +1405,100 @@ impl SessionWindowController {
             pw.im_ctx.focus_out();
             pw.im_ctx.set_client_widget(None::<&gtk4::Widget>);
             pw.gtk_win.close();
+        }
+    }
+
+    fn set_all_proxy_reconnecting(&self, reconnecting: bool, msg: &str) {
+        for pw in self.proxy_windows.borrow().values() {
+            if reconnecting {
+                let _ = pw.key_router.borrow_mut().on_focus_lost();
+                pw.reconnect_label.set_text(msg);
+                pw.reconnect_overlay.set_visible(true);
+                pw.reconnect_spinner.set_spinning(true);
+            } else {
+                pw.reconnect_spinner.set_spinning(false);
+                pw.reconnect_overlay.set_visible(false);
+            }
+        }
+    }
+
+    fn schedule_auto_reconnect(self: &Rc<Self>) {
+        if self.reconnect_scheduled.get() || self.session.is_closed() {
+            return;
+        }
+        self.reconnect_scheduled.set(true);
+        let attempt = self.reconnect_attempt.get();
+        self.reconnect_attempt.set(attempt.saturating_add(1));
+        let delay_ms = if attempt == 0 {
+            350
+        } else {
+            (1200 * attempt.min(4)).min(5000)
+        };
+        let c = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(delay_ms as u64), move || {
+            c.reconnect_scheduled.set(false);
+            if c.session.is_closed() || c.session.is_connected() || c.screen_locked.get() {
+                return;
+            }
+            let _ = c.session.dial_async(false);
+        });
+    }
+
+    fn query_desktop_screen_locked() -> bool {
+        if let Ok(conn) = zbus::blocking::Connection::session() {
+            for (dest, path, iface) in [
+                ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
+                ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"),
+                ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver", "org.cinnamon.ScreenSaver"),
+            ] {
+                if let Ok(reply) = conn.call_method(Some(dest), path, Some(iface), "GetActive", &()) {
+                    if let Ok(active) = reply.body().deserialize::<bool>() {
+                        if active {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn poll_screen_lock_and_keepalive(self: &Rc<Self>) {
+        if !self.has_ever_connected.get() || self.session.is_closed() {
+            return;
+        }
+        let now_ms = glib::monotonic_time() / 1000;
+        let locked = Self::query_desktop_screen_locked();
+        if locked {
+            if !self.screen_locked.get() {
+                self.screen_locked.set(true);
+                self.screen_locked_since_ms.set(now_ms);
+            } else if !self.session.is_suspended()
+                && now_ms - self.screen_locked_since_ms.get() >= 5 * 60 * 1000
+            {
+                self.pending_reconnect_on_unlock.set(true);
+                self.is_reconnecting.set(true);
+                let msg = tr(
+                    "息屏/锁屏满 5 分钟已暂挂，解锁唤醒后自动重连…",
+                    "Paused after 5 min screen-lock, resuming on unlock…",
+                );
+                self.status_banner.set_text(msg);
+                self.set_all_proxy_reconnecting(true, msg);
+                self.session.suspend_for_idle();
+            }
+        } else if self.screen_locked.get() {
+            self.screen_locked.set(false);
+            self.screen_locked_since_ms.set(0);
+            if self.session.is_connected() {
+                for &wid in self.proxy_windows.borrow().keys() {
+                    let _ = self.session.bridge().request_keyframe(wid);
+                }
+                self.session.refresh_apps(true);
+            } else if self.pending_reconnect_on_unlock.get() || self.is_reconnecting.get() {
+                self.pending_reconnect_on_unlock.set(false);
+                self.reconnect_attempt.set(0);
+                let _ = self.session.dial_async(false);
+            }
         }
     }
 

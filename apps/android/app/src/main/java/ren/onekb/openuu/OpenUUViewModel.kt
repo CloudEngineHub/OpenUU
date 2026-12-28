@@ -12,6 +12,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
@@ -23,6 +24,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -143,6 +145,40 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private val _connectionPhase = MutableStateFlow<ConnectionPhase>(ConnectionPhase.Idle)
     val connectionPhase: StateFlow<ConnectionPhase> = _connectionPhase.asStateFlow()
+
+    private val _hasActiveRemoteSession = MutableStateFlow(false)
+    val hasActiveRemoteSession: StateFlow<Boolean> = _hasActiveRemoteSession.asStateFlow()
+
+    private val _isReconnectingInWorkspace = MutableStateFlow(false)
+    val isReconnectingInWorkspace: StateFlow<Boolean> = _isReconnectingInWorkspace.asStateFlow()
+
+    private val _reconnectErrorText = MutableStateFlow<String?>(null)
+    val reconnectErrorText: StateFlow<String?> = _reconnectErrorText.asStateFlow()
+
+    private val _reconnectAuthRejected = MutableStateFlow(false)
+    val reconnectAuthRejected: StateFlow<Boolean> = _reconnectAuthRejected.asStateFlow()
+
+    private val _connectingStartedElapsedMs = MutableStateFlow(0L)
+    val connectingStartedElapsedMs: StateFlow<Long> = _connectingStartedElapsedMs.asStateFlow()
+
+    private val _reconnectingHostTitle = MutableStateFlow("Host")
+    val reconnectingHostTitle: StateFlow<String> = _reconnectingHostTitle.asStateFlow()
+
+    private var lastConnectedTarget: String = ""
+    private var lastConnectedPort: Int = OpenUUConstants.DEFAULT_PORT
+    private var lastConnectedPin: String = ""
+    private var lastConnectIsDirect: Boolean = false
+    private var savedHostDisplayName: String = ""
+    private var resumeBundleId: String? = null
+    private var resumeAppName: String = ""
+
+    private var isAppInBackground: Boolean = false
+    private var backgroundEnteredElapsedMs: Long = 0L
+    private var backgroundTimeoutJob: Job? = null
+    private var autoReconnectJob: Job? = null
+    private var autoReconnectAttempt: Int = 0
+    private var pendingReconnectOnForeground: Boolean = false
+    private var isSuspendingForBackground: Boolean = false
 
     private val _statusMessage = MutableStateFlow(L10n.t("vm.disconnected"))
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
@@ -316,6 +352,19 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private val _cursorKind = MutableStateFlow("arrow")
     val cursorKind: StateFlow<String> = _cursorKind.asStateFlow()
+
+    private val _cursorUpdateSeq = MutableStateFlow(0L)
+    val cursorUpdateSeq: StateFlow<Long> = _cursorUpdateSeq.asStateFlow()
+
+    private val _autoImeOnIBeam = MutableStateFlow(
+        audioPrefs.getBoolean("auto_ime_on_ibeam", true)
+    )
+    val autoImeOnIBeam: StateFlow<Boolean> = _autoImeOnIBeam.asStateFlow()
+
+    private val _floatingImeDirectMode = MutableStateFlow(
+        audioPrefs.getBoolean("floating_ime_direct_mode", false)
+    )
+    val floatingImeDirectMode: StateFlow<Boolean> = _floatingImeDirectMode.asStateFlow()
 
     private val _stickyModifiers = MutableStateFlow(0)
     val stickyModifiers: StateFlow<Int> = _stickyModifiers.asStateFlow()
@@ -935,10 +984,208 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         _deviceBook.value = deviceBookRepo.syncFromTrustedPeers(snap.trustedPeers)
     }
 
+    private fun updateReconnectingHostLabel() {
+        _reconnectingHostTitle.value = when {
+            savedHostDisplayName.isNotBlank() -> savedHostDisplayName
+            lastConnectedTarget.isNotBlank() -> lastConnectedTarget
+            else -> "Host"
+        }
+    }
+
+    private fun captureResumeWindowTarget() {
+        if (pendingFullDesktopSelect || _selectedWindowId.value == OpenUUConstants.FULL_DESKTOP_WINDOW_ID) {
+            resumeBundleId = OpenUUConstants.FULL_DESKTOP_BUNDLE_ID
+            resumeAppName = L10n.t("device.full_desktop")
+            return
+        }
+        val curWin = _selectedWindowId.value
+        if (curWin != 0) {
+            val matchedApp = _remoteApps.value.firstOrNull { app ->
+                app.windows.any { it.windowId == curWin }
+            } ?: _remoteWindows.value.firstOrNull { it.windowId == curWin }?.let { win ->
+                _remoteApps.value.firstOrNull { it.name.isNotBlank() && win.title.contains(it.name) }
+            }
+            if (matchedApp != null) {
+                resumeBundleId = matchedApp.bundleId
+                resumeAppName = matchedApp.name
+            }
+        } else if (userPausedAtLauncher) {
+            resumeBundleId = null
+            resumeAppName = ""
+        }
+    }
+
+    fun onControllerBackgrounded() {
+        if (isAppInBackground) return
+        isAppInBackground = true
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+
+        if (!_hasActiveRemoteSession.value) return
+        captureResumeWindowTarget()
+
+        val phase = _connectionPhase.value
+        if (phase.isConnected || phase.isConnecting) {
+            backgroundEnteredElapsedMs = SystemClock.elapsedRealtime()
+            appendLog(L10n.t("vm.log_bg_keepalive"))
+            updateReconnectingHostLabel()
+            ControllerKeepAliveService.start(appContext, _reconnectingHostTitle.value)
+            backgroundTimeoutJob?.cancel()
+            backgroundTimeoutJob = viewModelScope.launch {
+                delay(ControllerKeepAliveService.KEEP_ALIVE_TIMEOUT_MS)
+                if (isAppInBackground && _hasActiveRemoteSession.value) {
+                    suspendSessionAfterBackgroundTimeout()
+                }
+            }
+        } else {
+            pendingReconnectOnForeground = true
+        }
+    }
+
+    private fun suspendSessionAfterBackgroundTimeout() {
+        captureResumeWindowTarget()
+        isSuspendingForBackground = true
+        if (runtimeHandle != 0L) {
+            OpenUUNativeBridge.nativeDisconnect(runtimeHandle)
+        }
+        prepareWorkspaceForReconnect(L10n.t("reconnect.suspended"))
+        isSuspendingForBackground = false
+        pendingReconnectOnForeground = true
+        ControllerKeepAliveService.stop(appContext)
+        appendLog(L10n.t("vm.log_bg_timeout"))
+    }
+
+    fun onControllerForegrounded() {
+        val enteredAt = backgroundEnteredElapsedMs
+        val wasBackground = isAppInBackground
+        isAppInBackground = false
+        backgroundEnteredElapsedMs = 0L
+        backgroundTimeoutJob?.cancel()
+        backgroundTimeoutJob = null
+        ControllerKeepAliveService.stop(appContext)
+
+        if (!_hasActiveRemoteSession.value) return
+
+        if (_connectionPhase.value.isConnected) {
+            if (wasBackground) {
+                syncStreamQualityToHost(force = true)
+                syncMobileViewportToHost(force = true)
+                val winId = activeWindowIdAtomic
+                if (runtimeHandle != 0L && winId != 0) {
+                    OpenUUNativeBridge.nativeRequestKeyframe(runtimeHandle, winId)
+                }
+                refreshRemoteApps()
+            }
+            return
+        }
+
+        if (enteredAt > 0L && (SystemClock.elapsedRealtime() - enteredAt) >= ControllerKeepAliveService.KEEP_ALIVE_TIMEOUT_MS) {
+            appendLog(L10n.t("vm.log_bg_timeout"))
+        }
+        if (pendingReconnectOnForeground || (!_connectionPhase.value.isConnecting && _isReconnectingInWorkspace.value)) {
+            pendingReconnectOnForeground = false
+            autoReconnectAttempt = 0
+            retryReconnectNow()
+        }
+    }
+
+    private fun prepareWorkspaceForReconnect(status: String) {
+        audioPlayer.stop()
+        routeOptimization.reset()
+        releaseAllPopoverDecoders()
+        _activePopovers.value = emptyList()
+        _popoverReadyIds.value = emptySet()
+        _linkMode.value = ""
+        linkTransport = ""
+        _linkRttMs.value = 0
+        _linkBadge.value = L10n.t("vm.handshaking")
+        lastSentViewportKey = ""
+        lastSentStreamQuality = null
+        lastQualityLink = ""
+        _stickyModifiers.value = 0
+        _isReconnectingInWorkspace.value = true
+        _statusMessage.value = status
+    }
+
+    fun retryReconnectNow() {
+        if (!_hasActiveRemoteSession.value || lastConnectedTarget.isBlank() || runtimeHandle == 0L) return
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        _reconnectAuthRejected.value = false
+        _reconnectErrorText.value = null
+        _isReconnectingInWorkspace.value = true
+        performAutoReconnectDial()
+    }
+
+    private fun scheduleAutoReconnect(immediate: Boolean) {
+        if (!_hasActiveRemoteSession.value || lastConnectedTarget.isBlank() || _reconnectAuthRejected.value) return
+        if (isAppInBackground) {
+            pendingReconnectOnForeground = true
+            return
+        }
+        autoReconnectJob?.cancel()
+        val attempt = autoReconnectAttempt++
+        val delayMs = if (immediate) 350L else minOf(5000L, 1200L * maxOf(1, minOf(4, attempt)))
+        autoReconnectJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (_hasActiveRemoteSession.value && !isAppInBackground && !_connectionPhase.value.isConnected) {
+                performAutoReconnectDial()
+            }
+        }
+    }
+
+    private fun performAutoReconnectDial() {
+        if (!_hasActiveRemoteSession.value || lastConnectedTarget.isBlank() || runtimeHandle == 0L) return
+        updateReconnectingHostLabel()
+        val hostLabel = _reconnectingHostTitle.value
+        val msg = L10n.t("reconnect.title", hostLabel)
+        _isReconnectingInWorkspace.value = true
+        _reconnectErrorText.value = null
+        _connectingStartedElapsedMs.value = SystemClock.elapsedRealtime()
+        _connectionPhase.value = ConnectionPhase.Connecting(msg)
+        _statusMessage.value = msg
+        _linkBadge.value = L10n.t("vm.handshaking")
+        appendLog(L10n.t("vm.log_auto_reconnect", hostLabel))
+
+        val rc = if (lastConnectIsDirect && _tailscaleMode.value == 0) {
+            OpenUUNativeBridge.nativeConnectClient(runtimeHandle, lastConnectedTarget, lastConnectedPort, lastConnectedPin)
+        } else {
+            OpenUUNativeBridge.nativeConnectSmart(runtimeHandle, lastConnectedTarget, lastConnectedPort, lastConnectedPin)
+        }
+        if (rc != 0) {
+            _connectingStartedElapsedMs.value = 0L
+            val err = L10n.t("vm.err_invalid_params", rc)
+            _reconnectErrorText.value = err
+            _connectionPhase.value = ConnectionPhase.Error(err)
+        }
+    }
+
     fun connectSmart(target: String, defaultPort: Int = OpenUUConstants.DEFAULT_PORT, pin: String = "") {
         val cleanTarget = DeviceBookRepository.sanitizeTargetForUse(target)
         if (cleanTarget.isEmpty() || runtimeHandle == 0L) return
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        backgroundTimeoutJob?.cancel()
+        backgroundTimeoutJob = null
+        ControllerKeepAliveService.stop(appContext)
+        pendingReconnectOnForeground = false
+        autoReconnectAttempt = 0
+        _reconnectErrorText.value = null
+        _reconnectAuthRejected.value = false
+        if (cleanTarget != lastConnectedTarget) {
+            _hasActiveRemoteSession.value = false
+            _isReconnectingInWorkspace.value = false
+            savedHostDisplayName = ""
+            resumeBundleId = null
+            resumeAppName = ""
+        }
+        lastConnectedTarget = cleanTarget
+        lastConnectedPort = defaultPort
+        lastConnectedPin = pin.trim()
+        lastConnectIsDirect = false
+        updateReconnectingHostLabel()
         clearConnectionTracking()
+        _connectingStartedElapsedMs.value = SystemClock.elapsedRealtime()
         val msg = L10n.t("vm.connecting_to", cleanTarget)
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
         _statusMessage.value = msg
@@ -946,6 +1193,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         appendLog(L10n.t("vm.log_smart_connect", cleanTarget))
         val rc = OpenUUNativeBridge.nativeConnectSmart(runtimeHandle, cleanTarget, defaultPort, pin.trim())
         if (rc != 0) {
+            _connectingStartedElapsedMs.value = 0L
             _connectionPhase.value = ConnectionPhase.Error(L10n.t("vm.err_invalid_params", rc))
             appendLog(L10n.t("vm.log_smart_err", rc))
         }
@@ -955,7 +1203,29 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         if (_tailscaleMode.value != 0) return connectSmart(hostIp, port, pin)
         val cleanIp = hostIp.trim()
         if (cleanIp.isEmpty() || runtimeHandle == 0L) return
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        backgroundTimeoutJob?.cancel()
+        backgroundTimeoutJob = null
+        ControllerKeepAliveService.stop(appContext)
+        pendingReconnectOnForeground = false
+        autoReconnectAttempt = 0
+        _reconnectErrorText.value = null
+        _reconnectAuthRejected.value = false
+        if (cleanIp != lastConnectedTarget) {
+            _hasActiveRemoteSession.value = false
+            _isReconnectingInWorkspace.value = false
+            savedHostDisplayName = ""
+            resumeBundleId = null
+            resumeAppName = ""
+        }
+        lastConnectedTarget = cleanIp
+        lastConnectedPort = port
+        lastConnectedPin = pin.trim()
+        lastConnectIsDirect = true
+        updateReconnectingHostLabel()
         clearConnectionTracking()
+        _connectingStartedElapsedMs.value = SystemClock.elapsedRealtime()
         val msg = L10n.t("vm.connecting_to", "$cleanIp:$port")
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
         _statusMessage.value = msg
@@ -963,6 +1233,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         appendLog(L10n.t("vm.log_lan_connect", cleanIp, port))
         val rc = OpenUUNativeBridge.nativeConnectClient(runtimeHandle, cleanIp, port, pin.trim())
         if (rc != 0) {
+            _connectingStartedElapsedMs.value = 0L
             _connectionPhase.value = ConnectionPhase.Error(L10n.t("vm.err_invalid_direct", rc))
         }
     }
@@ -974,10 +1245,26 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun disconnect() {
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        backgroundTimeoutJob?.cancel()
+        backgroundTimeoutJob = null
+        ControllerKeepAliveService.stop(appContext)
+        _hasActiveRemoteSession.value = false
+        _isReconnectingInWorkspace.value = false
+        _reconnectErrorText.value = null
+        _reconnectAuthRejected.value = false
+        pendingReconnectOnForeground = false
+        autoReconnectAttempt = 0
+        resumeBundleId = null
+        resumeAppName = ""
+        savedHostDisplayName = ""
+        _connectingStartedElapsedMs.value = 0L
         if (runtimeHandle != 0L) {
             OpenUUNativeBridge.nativeDisconnect(runtimeHandle)
         }
         resetSessionState()
+        _selectedTab.value = MainTab.CONNECT
         _connectionPhase.value = ConnectionPhase.Idle
         _statusMessage.value = L10n.t("vm.disconnected_done")
         appendLog(L10n.t("vm.log_user_disc"))
@@ -1198,6 +1485,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     fun openRemoteApp(bundleId: String, appName: String = bundleId, windowId: Int = 0) {
         if (runtimeHandle == 0L) return
         appendLog(L10n.t("vm.log_open_app", appName, bundleId))
+        resumeBundleId = bundleId
+        resumeAppName = appName
         userPausedAtLauncher = false
         _showAppLauncher.value = false
         _remoteApps.value.firstOrNull { it.bundleId == bundleId }?.let { app ->
@@ -1335,6 +1624,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
             windowHistory.remove(prev)
             windowHistory.addLast(prev)
         }
+        resumeBundleId = null
+        resumeAppName = ""
         userPausedAtLauncher = true
         pendingFullDesktopSelect = false
         dragTargetWindowId = 0
@@ -1561,6 +1852,18 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                 syncMobileViewportToHost(force = true)
             }
         }
+    }
+
+    fun toggleAutoImeOnIBeam() {
+        val next = !_autoImeOnIBeam.value
+        _autoImeOnIBeam.value = next
+        audioPrefs.edit().putBoolean("auto_ime_on_ibeam", next).apply()
+    }
+
+    fun toggleFloatingImeDirectMode() {
+        val next = !_floatingImeDirectMode.value
+        _floatingImeDirectMode.value = next
+        audioPrefs.edit().putBoolean("floating_ime_direct_mode", next).apply()
     }
 
     fun setDisconnectGracePreset(preset: MobileDisconnectGracePreset) {
@@ -2560,6 +2863,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                 }
                 is ControlEvent.Cursor -> {
                     _cursorKind.value = evt.kind.ifBlank { "arrow" }
+                    _cursorUpdateSeq.value = _cursorUpdateSeq.value + 1L
                 }
                 is ControlEvent.ClipboardSync -> {
                     if (BuildConfig.OPENUU_PLAY && !activeController()) return@launch
@@ -2658,6 +2962,18 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         .substringBefore(" (")
                         .trim()
                         .ifEmpty { "Mac" }
+                    val wasReconnecting = _hasActiveRemoteSession.value && _isReconnectingInWorkspace.value
+                    autoReconnectJob?.cancel()
+                    autoReconnectJob = null
+                    autoReconnectAttempt = 0
+                    pendingReconnectOnForeground = false
+                    _reconnectAuthRejected.value = false
+                    _reconnectErrorText.value = null
+                    _hasActiveRemoteSession.value = true
+                    _isReconnectingInWorkspace.value = false
+                    savedHostDisplayName = hostName
+                    updateReconnectingHostLabel()
+                    _connectingStartedElapsedMs.value = 0L
                     _connectionPhase.value = ConnectionPhase.Connected(hostName)
                     audioPlayer.setMuted(!_remoteAudioEnabled.value)
                     if (runtimeHandle != 0L) {
@@ -2674,20 +2990,54 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                     if (e2eConfig != null) {
                         Log.i(E2E_TAG, "CONNECTED host=$hostName")
                     }
+                    val bid = resumeBundleId
+                    if (wasReconnecting && !bid.isNullOrBlank()) {
+                        clearConnectionTracking()
+                        synchronized(pendingFramesLock) {
+                            activeWindowIdAtomic = 0
+                        }
+                        openRemoteApp(bid, resumeAppName.ifBlank { hostName })
+                    }
                 }
                 msg.startsWith("connect failed:") -> {
                     val rawReason = msg.removePrefix("connect failed:").trim()
                     val reason = L10n.translateCoreMessage(rawReason)
                     val isAuthRejected = rawReason.contains("设备代码不存在或访问密码错误")
-                    resetSessionState()
-                    _connectionPhase.value = ConnectionPhase.Error(reason, isAuthRejected = isAuthRejected)
+                    _connectingStartedElapsedMs.value = 0L
                     if (e2eConfig != null) {
                         Log.e(E2E_TAG, "CONNECT_FAILED reason=$rawReason")
                     }
+                    if (_hasActiveRemoteSession.value) {
+                        _reconnectAuthRejected.value = isAuthRejected
+                        _reconnectErrorText.value = reason
+                        prepareWorkspaceForReconnect(reason)
+                        _connectionPhase.value = ConnectionPhase.Error(reason, isAuthRejected = isAuthRejected)
+                        if (!isAuthRejected) {
+                            scheduleAutoReconnect(immediate = false)
+                        }
+                    } else {
+                        resetSessionState()
+                        _connectionPhase.value = ConnectionPhase.Error(reason, isAuthRejected = isAuthRejected)
+                    }
                 }
                 msg.contains("disconnected") -> {
-                    resetSessionState()
-                    _connectionPhase.value = ConnectionPhase.Idle
+                    _connectingStartedElapsedMs.value = 0L
+                    if (_hasActiveRemoteSession.value) {
+                        captureResumeWindowTarget()
+                        prepareWorkspaceForReconnect(localizedMsg)
+                        updateReconnectingHostLabel()
+                        _connectionPhase.value = ConnectionPhase.Connecting(
+                            L10n.t("reconnect.title", _reconnectingHostTitle.value)
+                        )
+                        if (isAppInBackground || isSuspendingForBackground) {
+                            pendingReconnectOnForeground = true
+                        } else {
+                            scheduleAutoReconnect(immediate = autoReconnectAttempt == 0)
+                        }
+                    } else {
+                        resetSessionState()
+                        _connectionPhase.value = ConnectionPhase.Idle
+                    }
                 }
                 else -> {
                     if (_connectionPhase.value.isConnecting) {
@@ -2743,6 +3093,9 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onCleared() {
         super.onCleared()
+        autoReconnectJob?.cancel()
+        backgroundTimeoutJob?.cancel()
+        ControllerKeepAliveService.stop(appContext)
         runCatching {
             clipboardListener?.let { clipboardManager?.removePrimaryClipChangedListener(it) }
         }

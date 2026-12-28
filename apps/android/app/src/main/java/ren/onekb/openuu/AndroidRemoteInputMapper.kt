@@ -7,6 +7,55 @@ internal fun isRemoteMacHost(remotePeerOs: String): Boolean {
     return normalized.isEmpty() || normalized == "macos" || normalized == "darwin"
 }
 
+internal fun isRemoteTextInputCursor(cursorKind: String): Boolean {
+    return when (cursorKind.trim().lowercase()) {
+        "ibeam", "text" -> true
+        else -> false
+    }
+}
+
+/**
+ * Evaluates a Host `CursorUpdate` arriving [elapsedSinceTapMs] after a single left-click tap:
+ * - `"OPEN"`: cursor confirmed as I-beam/text within the post-click window -> open floating IME.
+ * - `"CANCEL"`: tap expired or non-text cursor confirmed after the post-click settle window.
+ * - `"WAIT"`: non-text cursor arrived immediately (< 130ms) while Electron/WebView may still switch to I-beam.
+ */
+internal fun evaluateAutoImeCursorReceipt(
+    cursorKind: String,
+    elapsedSinceTapMs: Long,
+    maxWindowMs: Long = 520L,
+    settleWindowMs: Long = 130L
+): String {
+    if (elapsedSinceTapMs < 0L || elapsedSinceTapMs > maxWindowMs) return "CANCEL"
+    if (isRemoteTextInputCursor(cursorKind)) return "OPEN"
+    return if (elapsedSinceTapMs >= settleWindowMs) "CANCEL" else "WAIT"
+}
+
+/**
+ * Computes the temporary upward canvas shift (in pixels) needed to keep the tapped/focused remote Y
+ * visible above the floating input bar + system soft keyboard without shrinking the video scale.
+ */
+internal fun computeImeCanvasLiftPx(
+    containerHeightPx: Float,
+    videoTopPx: Float,
+    videoHeightPx: Float,
+    effectiveScale: Float,
+    userPanY: Float,
+    focusNormY: Float?,
+    bottomOccludedPx: Float,
+    clearancePx: Float
+): Float {
+    val targetNormY = focusNormY ?: return 0f
+    if (bottomOccludedPx <= 1f || containerHeightPx <= 1f || videoHeightPx <= 1f) return 0f
+    val videoCenterY = videoTopPx + videoHeightPx / 2f
+    val focusScreenY = (videoTopPx + targetNormY.coerceIn(0f, 1f) * videoHeightPx - videoCenterY) *
+        effectiveScale.coerceAtLeast(0.1f) + videoCenterY + userPanY
+    val safeBottomY = (containerHeightPx - bottomOccludedPx - clearancePx)
+        .coerceAtLeast(containerHeightPx * 0.20f)
+    if (focusScreenY <= safeBottomY) return 0f
+    return (focusScreenY - safeBottomY).coerceIn(0f, containerHeightPx * 0.68f)
+}
+
 internal fun resolveRemotePointerIconType(cursorKind: String): Int = when (cursorKind.trim().lowercase()) {
     "ibeam", "text" -> AndroidPointerIcon.TYPE_TEXT
     "pointing_hand", "hand", "pointer" -> AndroidPointerIcon.TYPE_HAND

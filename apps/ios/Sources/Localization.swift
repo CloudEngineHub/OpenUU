@@ -958,6 +958,13 @@ enum L10n {
         "kbd.forward": Entry(zhHans: "前进", zhHant: "下一頁", en: "Forward"),
         "kbd.redo": Entry(zhHans: "重做", zhHant: "重做", en: "Redo"),
         "kbd.quit_app": Entry(zhHans: "退出应用", zhHant: "結束應用", en: "Quit"),
+        "kbd.float_placeholder": Entry(zhHans: "输入或语音转文字，点发送上屏…", zhHant: "輸入或語音轉文字，點發送上屏…", en: "Type or dictate to send…"),
+        "kbd.float_direct_hint": Entry(zhHans: "实时直通远端（退格/回车直达）", zhHant: "即時直通遠端（退格/Enter直達）", en: "Live direct input to remote"),
+        "kbd.mode_box": Entry(zhHans: "浮动框", zhHant: "浮動框", en: "Box"),
+        "kbd.mode_direct": Entry(zhHans: "直通", zhHant: "直通", en: "Direct"),
+        "kbd.send_btn": Entry(zhHans: "发送", zhHant: "發送", en: "Send"),
+        "kbd.a11y_toggle_aux": Entry(zhHans: "展开或收起虚拟快捷键", zhHant: "展開或收起虛擬快捷鍵", en: "Toggle shortcut keys panel"),
+        "ws.toggle_auto_ime": Entry(zhHans: "点击输入框自动弹出输入法", zhHant: "點擊輸入框自動彈出輸入法", en: "Auto-open keyboard on text fields"),
 
         // ViewModel Status & Logs
         "vm.disconnected": Entry(zhHans: "未连接", zhHant: "未連線", en: "Disconnected"),
@@ -1050,5 +1057,16 @@ enum L10n {
         "snug.grace_15": Entry(zhHans: "15 秒", zhHant: "15 秒", en: "15s"),
         "snug.grace_60": Entry(zhHans: "60 秒", zhHant: "60 秒", en: "60s"),
         "snug.excluded_apps": Entry(zhHans: "保持原布局的应用 (%d)", zhHant: "保持原佈局的應用 (%d)", en: "Excluded Apps (%d)"),
+
+        // Background Keepalive & Seamless Auto-Reconnect
+        "reconnect.title": Entry(zhHans: "正在自动重连至 %@…", zhHant: "正在自動重連至 %@…", en: "Reconnecting to %@…"),
+        "reconnect.title_generic": Entry(zhHans: "正在自动恢复远程连接…", zhHant: "正在自動恢復遠端連線…", en: "Restoring remote session…"),
+        "reconnect.suspended": Entry(zhHans: "后台超过 5 分钟已暂挂，返回后正在自动重连…", zhHant: "背景超過 5 分鐘已暫掛，返回後正在自動重連…", en: "Paused after 5 min in background, reconnecting…"),
+        "reconnect.elapsed": Entry(zhHans: "正在建立加密通道（已等待 %ds）", zhHant: "正在建立加密通道（已等待 %ds）", en: "Establishing encrypted link (%ds)"),
+        "reconnect.retry_now": Entry(zhHans: "立即重连", zhHant: "立即重連", en: "Reconnect Now"),
+        "reconnect.back_home": Entry(zhHans: "断开并返回首页", zhHant: "中斷並返回首頁", en: "Disconnect & Return Home"),
+        "vm.log_bg_keepalive": Entry(zhHans: "切换后台/息屏：启动 5 分钟临时保活", zhHant: "切換背景/熄屏：啟動 5 分鐘臨時保活", en: "Background/screen-off: keeping session alive for 5 min"),
+        "vm.log_bg_timeout": Entry(zhHans: "后台/息屏满 5 分钟未重新打开，已自动断连暂挂（重新打开后自动重连）", zhHant: "背景/熄屏滿 5 分鐘未重新開啟，已自動斷連暫掛（重新開啟後自動重連）", en: "Backgrounded for 5 min without reopening: suspended connection (will auto-reconnect on reopen)"),
+        "vm.log_auto_reconnect": Entry(zhHans: "正在自动重连远程设备: %@", zhHant: "正在自動重連遠端裝置: %@", en: "Auto-reconnecting to %@"),
     ]
 }

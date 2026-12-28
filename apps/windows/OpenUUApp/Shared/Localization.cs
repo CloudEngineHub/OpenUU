@@ -1516,6 +1516,11 @@ public static class L10n
         ["proxy.phone_screen_off_tip"] = ("熄灭被控手机屏幕（局域网省电防烧屏）", "熄滅被控手機螢幕（區域網路省電防烙印）", "Turn Off Phone Screen (LAN Power Saving)"),
         ["proxy.phone_screen_wake_tip"] = ("被控手机已熄屏 · 点击恢复亮屏", "被控手機已熄屏 · 點擊恢復亮屏", "Phone Screen Is Off · Click to Wake"),
         ["proxy.phone_screen_off_lan_only_tip"] = ("手机熄屏仅支持物理局域网直连", "手機熄屏僅支援實體區域網路直連", "Phone Screen-Off Is Available on Physical LAN Only"),
-        ["proxy.phone_screen_off_disabled_host_tip"] = ("请先在被控手机端开启「局域网被控允许熄屏」", "請先在被控手機端開啟「區域網路被控允許熄屏」", "Enable \"Allow Screen-Off on LAN\" on the Phone First")
+        ["proxy.phone_screen_off_disabled_host_tip"] = ("请先在被控手机端开启「局域网被控允许熄屏」", "請先在被控手機端開啟「區域網路被控允許熄屏」", "Enable \"Allow Screen-Off on LAN\" on the Phone First"),
+        ["reconnect.window_title"] = ("正在自动重连至 {0}…", "正在自動重連至 {0}…", "Reconnecting to {0}…"),
+        ["reconnect.suspended_idle"] = ("息屏/锁屏满 5 分钟已暂挂，唤醒后自动重连…", "熄屏/鎖定滿 5 分鐘已暫掛，喚醒後自動重連…", "Paused after 5 min screen-off, resuming on wake…"),
+        ["log.ctrl_screen_off_keepalive"] = ("[控制端] 屏幕已熄灭/锁屏：保持远程连接临时保活 5 分钟", "[控制端] 螢幕已熄滅/鎖定：保持遠端連線臨時保活 5 分鐘", "[Client] Display off/locked: keeping remote sessions alive for 5 min"),
+        ["log.ctrl_screen_off_timeout"] = ("[{0}] 息屏已满 5 分钟，已自动暂挂断连（唤醒后自动重连恢复窗口）", "[{0}] 熄屏已滿 5 分鐘，已自動暫掛斷連（喚醒後自動重連恢復視窗）", "[{0}] Screen off for 5 min: suspended connection (will auto-reconnect on wake)"),
+        ["log.ctrl_auto_reconnect"] = ("[{0}] 正在自动重连并恢复远程窗口…", "[{0}] 正在自動重連並恢復遠端視窗…", "[{0}] Auto-reconnecting and restoring remote windows…")
     };
 }

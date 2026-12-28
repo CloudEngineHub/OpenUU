@@ -121,6 +121,14 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     public bool AutoOpenFullDesktopOnConnect { get; set; }
     private bool _lastConnectUsedEmptyPassword;
+    private bool _lastConnectNoTrust;
+    public bool HasActiveSession { get; private set; }
+    private readonly HashSet<string> _resumeBundleIdsOnReconnect = new(StringComparer.OrdinalIgnoreCase);
+    private bool _isScreenAsleepOrLocked;
+    private bool _pendingReconnectOnScreenWake;
+    private bool _isSuspendingForIdleScreen;
+    private CancellationTokenSource? _autoReconnectCts;
+    private int _autoReconnectAttempt;
     public Action<RemotePeerSession>? OnReauthPinNeeded { get; set; }
     public uint QualityMode { get; private set; } = 0;
     public bool PreferHevc { get; private set; } = true;
@@ -488,7 +496,16 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                     ConnectingStartedAtUtc = null;
                     ErrorMessage = "";
                     _hevcWarnLoggedThisSession = false;
+                    bool wasReconnecting = HasActiveSession && _resumeBundleIdsOnReconnect.Count > 0;
+                    var bundlesToRestore = _resumeBundleIdsOnReconnect.ToList();
+                    _resumeBundleIdsOnReconnect.Clear();
+                    CancelAutoReconnect();
+                    _autoReconnectAttempt = 0;
+                    _pendingReconnectOnScreenWake = false;
+                    HasActiveSession = true;
                     Phase = RemoteSessionPhase.Connected;
+                    foreach (var pw in _proxyWindows.Values)
+                        pw.SetReconnectingState(false, "");
                     AudioPlayer.SetMuted(_isAudioMuted);
                     Bridge.SendAudioControl(enabled: !_isAudioMuted, muteHost: _muteHostSpeakers);
                     // Send HEVC capability & initial quality preference before RequestAppList / StartSession.
@@ -506,27 +523,71 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                         AutoOpenFullDesktopOnConnect = false;
                         OpenFullDesktop();
                     }
+                    else if (wasReconnecting)
+                    {
+                        foreach (var bid in bundlesToRestore)
+                        {
+                            if (string.Equals(bid, MultiWindowCaptureManager.FullDesktopBundleId, StringComparison.OrdinalIgnoreCase))
+                                OpenFullDesktop();
+                            else
+                            {
+                                _openedBundleIds.Add(bid);
+                                _lastOpenedBundleId = bid;
+                                Bridge.StartRemoteSession(bid, 0);
+                            }
+                        }
+                    }
                 }
                 else if (msg.StartsWith("connect failed:", StringComparison.OrdinalIgnoreCase))
                 {
                     string rawReason = msg["connect failed:".Length..].Trim();
-                    bool isAuthReauthNeeded = _lastConnectUsedEmptyPassword && rawReason.Contains("设备代码不存在或访问密码错误", StringComparison.Ordinal);
+                    bool isAnyAuthRejected = rawReason.Contains("设备代码不存在或访问密码错误", StringComparison.Ordinal);
+                    bool isAuthReauthNeeded = _lastConnectUsedEmptyPassword && isAnyAuthRejected;
                     string reason = isAuthReauthNeeded ? L10n.T("sess.reauth_pin_needed") : L10n.TranslateCoreMessage(rawReason);
-                    CleanupSessionWindows();
                     ConnectingStartedAtUtc = null;
-                    ErrorMessage = reason;
-                    Phase = RemoteSessionPhase.Error;
-                    if (isAuthReauthNeeded)
-                        OnReauthPinNeeded?.Invoke(this);
+                    if (HasActiveSession && !isAnyAuthRejected)
+                    {
+                        PrepareProxiesForReconnect(reason);
+                        Phase = RemoteSessionPhase.Connecting;
+                        StatusMessage = reason;
+                        ScheduleAutoReconnect(immediate: false);
+                    }
+                    else
+                    {
+                        HasActiveSession = false;
+                        _resumeBundleIdsOnReconnect.Clear();
+                        CleanupSessionWindows();
+                        ErrorMessage = reason;
+                        Phase = RemoteSessionPhase.Error;
+                        if (isAuthReauthNeeded)
+                            OnReauthPinNeeded?.Invoke(this);
+                    }
                     OnStateMutated?.Invoke();
                 }
                 else if (msg.Contains("disconnected", StringComparison.OrdinalIgnoreCase))
                 {
-                    CleanupSessionWindows();
                     ConnectingStartedAtUtc = null;
                     _lastLinkTier = null;
                     _lastLinkRttMs = 0;
-                    Phase = RemoteSessionPhase.Idle;
+                    if (HasActiveSession)
+                    {
+                        CaptureResumeBundlesForReconnect();
+                        string reconnectMsg = _isSuspendingForIdleScreen
+                            ? L10n.T("reconnect.suspended_idle")
+                            : L10n.F("reconnect.window_title", Alias);
+                        PrepareProxiesForReconnect(reconnectMsg);
+                        Phase = RemoteSessionPhase.Connecting;
+                        StatusMessage = reconnectMsg;
+                        if (_isScreenAsleepOrLocked || _isSuspendingForIdleScreen)
+                            _pendingReconnectOnScreenWake = true;
+                        else
+                            ScheduleAutoReconnect(immediate: _autoReconnectAttempt == 0);
+                    }
+                    else
+                    {
+                        CleanupSessionWindows();
+                        Phase = RemoteSessionPhase.Idle;
+                    }
                     OnStateMutated?.Invoke();
                 }
                 else if (IsConnecting)
@@ -801,9 +862,13 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         bool? persistPassword = null)
     {
         string trimmedPassword = (password ?? "").Trim();
+        CancelAutoReconnect();
+        _autoReconnectAttempt = 0;
+        _pendingReconnectOnScreenWake = false;
         IsEphemeral = ephemeral ?? noTrust;
         PersistPasswordOnConnect = persistPassword ?? (!noTrust && !string.IsNullOrEmpty(trimmedPassword));
         LastConnectPassword = trimmedPassword;
+        _lastConnectNoTrust = noTrust;
         AutoOpenFullDesktopOnConnect = autoOpenDesktop;
         _lastConnectUsedEmptyPassword = string.IsNullOrEmpty(trimmedPassword);
         ConnectingStartedAtUtc = DateTime.UtcNow;
@@ -818,6 +883,11 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     public void Disconnect()
     {
+        CancelAutoReconnect();
+        _autoReconnectAttempt = 0;
+        _pendingReconnectOnScreenWake = false;
+        HasActiveSession = false;
+        _resumeBundleIdsOnReconnect.Clear();
         Bridge.Disconnect();
         CleanupSessionWindows();
         ConnectingStartedAtUtc = null;
@@ -826,6 +896,126 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         Phase = RemoteSessionPhase.Idle;
         LinkBadge = "";
         OnStatusLog?.Invoke(L10n.F("sess.log_disconnected", Alias));
+    }
+
+    private void CancelAutoReconnect()
+    {
+        try { _autoReconnectCts?.Cancel(); } catch { }
+        try { _autoReconnectCts?.Dispose(); } catch { }
+        _autoReconnectCts = null;
+    }
+
+    private void CaptureResumeBundlesForReconnect()
+    {
+        foreach (var bid in _openedBundleIds)
+            _resumeBundleIdsOnReconnect.Add(bid);
+        foreach (var kv in _windowToBundleId)
+        {
+            if (!_locallyClosedWindows.Contains(kv.Key))
+                _resumeBundleIdsOnReconnect.Add(kv.Value);
+        }
+    }
+
+    private void PrepareProxiesForReconnect(string message)
+    {
+        AudioPlayer.Stop();
+        LinkBadge = L10n.T("sess.handshaking");
+        VideoRouter.SetWanJitterMode(false);
+        foreach (var pw in _proxyWindows.Values)
+            pw.SetReconnectingState(true, message);
+    }
+
+    private void ScheduleAutoReconnect(bool immediate)
+    {
+        if (!HasActiveSession) return;
+        if (_isScreenAsleepOrLocked)
+        {
+            _pendingReconnectOnScreenWake = true;
+            return;
+        }
+        CancelAutoReconnect();
+        int attempt = _autoReconnectAttempt++;
+        int delayMs = immediate ? 350 : Math.Min(5000, 1200 * Math.Max(1, Math.Min(4, attempt)));
+        var cts = new CancellationTokenSource();
+        _autoReconnectCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0)
+                    await Task.Delay(delayMs, cts.Token);
+                if (cts.IsCancellationRequested) return;
+                System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+                {
+                    if (!cts.IsCancellationRequested && HasActiveSession && !_isScreenAsleepOrLocked && !IsConnected)
+                        PerformAutoReconnectDial();
+                });
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    private void PerformAutoReconnectDial()
+    {
+        if (!HasActiveSession) return;
+        ConnectingStartedAtUtc = DateTime.UtcNow;
+        Phase = RemoteSessionPhase.Connecting;
+        ErrorMessage = "";
+        string msg = L10n.F("reconnect.window_title", Alias);
+        StatusMessage = msg;
+        LinkBadge = L10n.T("sess.handshaking");
+        foreach (var pw in _proxyWindows.Values)
+            pw.SetReconnectingState(true, msg);
+        OnStatusLog?.Invoke(L10n.F("log.ctrl_auto_reconnect", Alias));
+        OnStateMutated?.Invoke();
+        Bridge.SetClientNoTrust(_lastConnectNoTrust);
+        Bridge.ConnectSmart(Target, Port, LastConnectPassword);
+    }
+
+    public void NoteControllerScreenSlept()
+    {
+        _isScreenAsleepOrLocked = true;
+        CancelAutoReconnect();
+        if (HasActiveSession && !IsConnected)
+            _pendingReconnectOnScreenWake = true;
+    }
+
+    public void SuspendForIdleScreenTimeout()
+    {
+        if (!HasActiveSession) return;
+        CaptureResumeBundlesForReconnect();
+        _isSuspendingForIdleScreen = true;
+        Bridge.Disconnect();
+        string msg = L10n.T("reconnect.suspended_idle");
+        PrepareProxiesForReconnect(msg);
+        _isSuspendingForIdleScreen = false;
+        _pendingReconnectOnScreenWake = true;
+        ConnectingStartedAtUtc = null;
+        Phase = RemoteSessionPhase.Connecting;
+        StatusMessage = msg;
+        OnStatusLog?.Invoke(L10n.F("log.ctrl_screen_off_timeout", Alias));
+        OnStateMutated?.Invoke();
+    }
+
+    public void NoteControllerScreenWoke()
+    {
+        _isScreenAsleepOrLocked = false;
+        if (!HasActiveSession) return;
+        if (IsConnected)
+        {
+            foreach (var wid in _proxyWindows.Keys)
+            {
+                if (!_locallyClosedWindows.Contains(wid))
+                    Bridge.RequestKeyframe(wid);
+            }
+            Bridge.RequestAppList();
+        }
+        else if (_pendingReconnectOnScreenWake || _autoReconnectCts == null)
+        {
+            _pendingReconnectOnScreenWake = false;
+            _autoReconnectAttempt = 0;
+            PerformAutoReconnectDial();
+        }
     }
 
     public void ClearError()

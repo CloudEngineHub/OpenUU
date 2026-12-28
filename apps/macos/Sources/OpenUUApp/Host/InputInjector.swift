@@ -32,6 +32,8 @@ final class InputInjector: @unchecked Sendable {
     private var suppressedCmdWKeyUpWindowID: CGWindowID = 0
     private var lastHoverTime: CFAbsoluteTime = 0
     private var lastCursorKind: String = ""
+    private var mouseClickInspectGen: UInt64 = 0
+    private var isHostCursorRestored: Bool = false
     private let clipboardCommitLock = NSLock()
     private let pendingClipboardGroup = DispatchGroup()
     private var pendingClipboardCount: Int = 0
@@ -126,6 +128,7 @@ final class InputInjector: @unchecked Sendable {
     private func captureHostCursorBeforeWarp() {
         pendingCursorRestore?.cancel()
         pendingCursorRestore = nil
+        isHostCursorRestored = false
 
         if let cur = CGEvent(source: nil)?.location, !isPointOnVirtualDisplay(cur) {
             lastKnownHostCursorPosition = cur
@@ -180,6 +183,7 @@ final class InputInjector: @unchecked Sendable {
                 return
             }
             self.savedHostCursorPosition = nil
+            self.isHostCursorRestored = true
             CGWarpMouseCursorPosition(target)
             CGAssociateMouseAndMouseCursorPosition(1)
         }
@@ -640,10 +644,16 @@ final class InputInjector: @unchecked Sendable {
                 Self.applyModifierFlags(flags, to: ev)
                 ev.post(tap: .cghidEventTap)
             }
+            if type == 1 || type == 3 {
+                mouseClickInspectGen &+= 1
+                isHostCursorRestored = false
+            }
             if type == 2 && (!flags.isEmpty || !activeInjectedModifiers.isEmpty) {
                 releaseAllInjectedModifiers()
             }
-            if type == 0 || type == 1 || type == 2 {
+            if type == 2 && cgButton == .left {
+                schedulePostClickCursorInspection()
+            } else if type == 0 || type == 1 || type == 2 {
                 inspectAndEmitCursorShape()
             }
 
@@ -1277,7 +1287,14 @@ final class InputInjector: @unchecked Sendable {
             dragOutEmittedForCurrentDrag = false
         }
 
-        if type == 1 || type == 2 {
+        if type == 1 || type == 3 {
+            mouseClickInspectGen &+= 1
+            isHostCursorRestored = false
+        }
+
+        if type == 2 && cgButton == .left {
+            schedulePostClickCursorInspection()
+        } else if type == 1 || type == 2 {
             inspectAndEmitCursorShape()
         }
 
@@ -1291,11 +1308,27 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
-    private func inspectAndEmitCursorShape() {
+    private func schedulePostClickCursorInspection() {
+        mouseClickInspectGen &+= 1
+        let gen = mouseClickInspectGen
+        isHostCursorRestored = false
+        inspectAndEmitCursorShape(forceEmit: true)
+        for delayMs in [45, 100] {
+            injectQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                guard let self,
+                      self.mouseClickInspectGen == gen,
+                      !self.isRemoteMouseButtonDown,
+                      !self.isHostCursorRestored else { return }
+                self.inspectAndEmitCursorShape(forceEmit: false)
+            }
+        }
+    }
+
+    private func inspectAndEmitCursorShape(forceEmit: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let kind = Self.classifySystemCursor()
-            if kind != self.lastCursorKind {
+            if forceEmit || kind != self.lastCursorKind {
                 self.lastCursorKind = kind
                 self.onCursorKindChanged?(kind)
             }

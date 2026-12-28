@@ -826,6 +826,8 @@ public sealed class AppState : ObservableBase, IDisposable
         _statusLog = L10n.T("status.ready");
         _coordStatusText = L10n.T("host.coord_off");
         L10n.LanguageChanged += OnLanguageChanged;
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSystemSessionSwitch;
 
         HostBridge = new OpenUUBridge(configDir: customConfigDir);
         ProbeBridge = new OpenUUBridge(configDir: customConfigDir);
@@ -1635,7 +1637,7 @@ public sealed class AppState : ObservableBase, IDisposable
     private void RefreshConnectedSessionsList()
     {
         var desired = _activeSessionOrder
-            .Where(id => _sessions.TryGetValue(id, out var s) && (s.IsConnected || s.IsConnecting))
+            .Where(id => _sessions.TryGetValue(id, out var s) && (s.IsConnected || s.IsConnecting || s.HasActiveSession))
             .Select(id => _sessions[id])
             .ToList();
 
@@ -2683,9 +2685,107 @@ public sealed class AppState : ObservableBase, IDisposable
         }
     }
 
+    private CancellationTokenSource? _controllerScreenOffCts;
+    private bool _holdingControllerKeepAliveState;
+    private static readonly TimeSpan ControllerScreenOffKeepAliveDuration = TimeSpan.FromMinutes(5);
+
+    private void OnSystemPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            if (e.Mode == Microsoft.Win32.PowerModes.Suspend)
+                HandleControllerScreenOffOrLocked();
+            else if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+                HandleControllerScreenWokeOrUnlocked();
+        });
+    }
+
+    private void OnSystemSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+    {
+        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            if (e.Reason is Microsoft.Win32.SessionSwitchReason.SessionLock or Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect)
+                HandleControllerScreenOffOrLocked();
+            else if (e.Reason is Microsoft.Win32.SessionSwitchReason.SessionUnlock or Microsoft.Win32.SessionSwitchReason.ConsoleConnect)
+                HandleControllerScreenWokeOrUnlocked();
+        });
+    }
+
+    public void HandleControllerDisplayPowerState(int displayState)
+    {
+        // GUID_CONSOLE_DISPLAY_STATE: 0 = Off, 1 = On, 2 = Dimmed
+        if (displayState == 0)
+            HandleControllerScreenOffOrLocked();
+        else if (displayState == 1)
+            HandleControllerScreenWokeOrUnlocked();
+    }
+
+    private void AcquireControllerKeepAliveExecutionState()
+    {
+        if (_holdingControllerKeepAliveState) return;
+        _holdingControllerKeepAliveState = true;
+        if (!IsHostRunning)
+            Win32Interop.SetThreadExecutionState(Win32Interop.ES_CONTINUOUS | Win32Interop.ES_SYSTEM_REQUIRED);
+    }
+
+    private void ReleaseControllerKeepAliveExecutionState()
+    {
+        if (!_holdingControllerKeepAliveState) return;
+        _holdingControllerKeepAliveState = false;
+        if (!IsHostRunning)
+            Win32Interop.SetThreadExecutionState(Win32Interop.ES_CONTINUOUS);
+    }
+
+    private void HandleControllerScreenOffOrLocked()
+    {
+        var activeSessions = _sessions.Values.Where(s => s.HasActiveSession).ToList();
+        if (activeSessions.Count == 0) return;
+        foreach (var s in activeSessions)
+            s.NoteControllerScreenSlept();
+        if (_controllerScreenOffCts != null) return;
+
+        AcquireControllerKeepAliveExecutionState();
+        StatusLog = L10n.T("log.ctrl_screen_off_keepalive");
+        var cts = new CancellationTokenSource();
+        _controllerScreenOffCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(ControllerScreenOffKeepAliveDuration, cts.Token);
+                if (cts.IsCancellationRequested) return;
+                System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+                {
+                    if (cts.IsCancellationRequested) return;
+                    _controllerScreenOffCts = null;
+                    ReleaseControllerKeepAliveExecutionState();
+                    foreach (var s in _sessions.Values.Where(s => s.HasActiveSession && (s.IsConnected || s.IsConnecting)))
+                        s.SuspendForIdleScreenTimeout();
+                });
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    private void HandleControllerScreenWokeOrUnlocked()
+    {
+        try { _controllerScreenOffCts?.Cancel(); } catch { }
+        try { _controllerScreenOffCts?.Dispose(); } catch { }
+        _controllerScreenOffCts = null;
+        ReleaseControllerKeepAliveExecutionState();
+        foreach (var s in _sessions.Values.Where(s => s.HasActiveSession))
+            s.NoteControllerScreenWoke();
+    }
+
     public void Dispose()
     {
         L10n.LanguageChanged -= OnLanguageChanged;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSystemSessionSwitch;
+        try { _controllerScreenOffCts?.Cancel(); } catch { }
+        try { _controllerScreenOffCts?.Dispose(); } catch { }
+        _controllerScreenOffCts = null;
+        ReleaseControllerKeepAliveExecutionState();
         try { _pinSyncDebounceCts?.Cancel(); } catch { }
         try { _pinSyncDebounceCts?.Dispose(); } catch { }
         _pinSyncDebounceCts = null;

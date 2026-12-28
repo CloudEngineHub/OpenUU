@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import IOKit.pwr_mgt
 import SwiftUI
 
 enum SidebarTab: String, CaseIterable, Identifiable {
@@ -451,10 +452,14 @@ final class AppState: ObservableObject {
     private var didStartBackgroundServices = false
     private var hasOpenUserWindows = false
     private var updaterCancellables: Set<AnyCancellable> = []
+    private static let controllerScreenOffKeepAliveSecs: TimeInterval = 5 * 60
+    private var controllerScreenOffTask: Task<Void, Never>?
+    private var controllerKeepAliveAssertionID: IOPMAssertionID = 0
+    private var hasControllerKeepAliveAssertion: Bool = false
 
     var connectedSessions: [RemotePeerSession] {
         activeSessionOrder.compactMap { id in
-            guard let s = sessions[id], s.phase.isConnected || s.phase.isConnecting else { return nil }
+            guard let s = sessions[id], s.phase.isConnected || s.phase.isConnecting || s.hasActiveRemoteSession else { return nil }
             return s
         }
     }
@@ -546,6 +551,8 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.releaseControllerScreenOffAssertion()
+                self.controllerScreenOffTask?.cancel()
                 self.tailscale.shutdown()
                 self.sleepPreventer.releaseAll()
                 self.hostBridge.stopHost()
@@ -568,6 +575,7 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 OpenUULogger.shared.info("POWER", "screensDidSleep activeHostClient=\(self.hasActiveHostClient)")
                 self.captureManager.handleDisplayDidSleep()
+                self.handleControllerDisplaySleptOrLocked()
             }
         }
 
@@ -583,6 +591,47 @@ final class AppState: ObservableObject {
                 if self.isHostRunning && self.hasActiveHostClient {
                     await self.captureManager.handleDisplayDidWake()
                 }
+                self.handleControllerDisplayWokeOrUnlocked()
+            }
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleControllerDisplaySleptOrLocked()
+            }
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleControllerDisplayWokeOrUnlocked()
+            }
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleControllerDisplaySleptOrLocked()
+            }
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleControllerDisplayWokeOrUnlocked()
             }
         }
 
@@ -611,6 +660,57 @@ final class AppState: ObservableObject {
         }
         setupHostCallbacks()
         setupSharedManagers()
+    }
+
+    private func acquireControllerScreenOffAssertion() {
+        guard !hasControllerKeepAliveAssertion else { return }
+        var assertionID: IOPMAssertionID = 0
+        let status = IOPMAssertionCreateWithName(
+            "PreventUserIdleSystemSleep" as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "OpenUU Controller 5-Min Screen-Off Keepalive" as CFString,
+            &assertionID
+        )
+        if status == kIOReturnSuccess {
+            controllerKeepAliveAssertionID = assertionID
+            hasControllerKeepAliveAssertion = true
+        }
+    }
+
+    private func releaseControllerScreenOffAssertion() {
+        guard hasControllerKeepAliveAssertion else { return }
+        IOPMAssertionRelease(controllerKeepAliveAssertionID)
+        controllerKeepAliveAssertionID = 0
+        hasControllerKeepAliveAssertion = false
+    }
+
+    private func handleControllerDisplaySleptOrLocked() {
+        let activeCtrlSessions = sessions.values.filter { $0.hasActiveRemoteSession }
+        guard !activeCtrlSessions.isEmpty else { return }
+        for s in activeCtrlSessions {
+            s.noteControllerScreenSlept()
+        }
+        guard controllerScreenOffTask == nil else { return }
+        acquireControllerScreenOffAssertion()
+        statusLog = L10n.t("log.ctrl_screen_off_keepalive")
+        controllerScreenOffTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.controllerScreenOffKeepAliveSecs))
+            guard let self, !Task.isCancelled else { return }
+            self.controllerScreenOffTask = nil
+            self.releaseControllerScreenOffAssertion()
+            for s in self.sessions.values where s.hasActiveRemoteSession && (s.phase.isConnected || s.phase.isConnecting) {
+                s.suspendForIdleScreenTimeout()
+            }
+        }
+    }
+
+    private func handleControllerDisplayWokeOrUnlocked() {
+        controllerScreenOffTask?.cancel()
+        controllerScreenOffTask = nil
+        releaseControllerScreenOffAssertion()
+        for s in sessions.values where s.hasActiveRemoteSession {
+            s.noteControllerScreenWoke()
+        }
     }
 
     private func updateHostPowerAssertions() {

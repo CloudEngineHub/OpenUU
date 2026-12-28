@@ -71,12 +71,16 @@ struct SessionState {
 
 pub struct RemotePeerSession {
     target: String,
+    default_port: u16,
+    pin: String,
     bridge: Arc<CoreBridge>,
     audio_player: Arc<AudioStreamPlayer>,
     state: Arc<Mutex<SessionState>>,
     ui_tx: Sender<SessionUiEvent>,
     ui_rx: Receiver<SessionUiEvent>,
     connected: Arc<AtomicBool>,
+    dialing: Arc<AtomicBool>,
+    suspended: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
 }
 
@@ -108,18 +112,18 @@ impl RemotePeerSession {
 
         let session = Arc::new(Self {
             target: target.trim().to_string(),
+            default_port,
+            pin: pin.trim().to_string(),
             bridge: bridge.clone(),
             audio_player,
             state,
             ui_tx,
             ui_rx,
             connected: Arc::new(AtomicBool::new(false)),
+            dialing: Arc::new(AtomicBool::new(false)),
+            suspended: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
         });
-
-        let sess_worker = session.clone();
-        let target_owned = target.trim().to_string();
-        let pin_owned = pin.trim().to_string();
 
         // Spawn event pump first so status messages during handshake are immediately captured
         let sess_pump = session.clone();
@@ -130,8 +134,25 @@ impl RemotePeerSession {
             })
             .map_err(|e| e.to_string())?;
 
+        session.dial_async(true)?;
+        Ok(session)
+    }
+
+    pub fn dial_async(self: &Arc<Self>, is_initial: bool) -> Result<(), String> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err("Session closed".to_string());
+        }
+        if self.dialing.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.suspended.store(false, Ordering::Relaxed);
+        let sess_worker = self.clone();
+        let target_owned = self.target.clone();
+        let port = self.default_port;
+        let pin_owned = self.pin.clone();
+
         // Run blocking `connect_smart` on a background thread so GTK UI stays 100% responsive
-        thread::Builder::new()
+        let res = thread::Builder::new()
             .name("openuu-client-dial".to_string())
             .spawn(move || {
                 let display_target = format_target_for_display(&target_owned);
@@ -142,27 +163,58 @@ impl RemotePeerSession {
                     )));
                 match sess_worker
                     .bridge
-                    .connect_smart(&target_owned, default_port, &pin_owned)
+                    .connect_smart(&target_owned, port, &pin_owned)
                 {
                     Ok(()) => {
+                        sess_worker.dialing.store(false, Ordering::Relaxed);
                         sess_worker.connected.store(true, Ordering::Relaxed);
                         let _ = sess_worker
                             .ui_tx
                             .try_send(SessionUiEvent::StatusChanged("Connected".to_string()));
                         Self::send_quality(&sess_worker.bridge, sess_worker.quality_mode(), false);
+                        let (audio_en, mute_host) = sess_worker
+                            .state
+                            .lock()
+                            .map(|g| (g.audio_enabled, g.mute_host))
+                            .unwrap_or((true, false));
+                        let _ = sess_worker.bridge.send_audio_control(audio_en, mute_host);
                         let _ = sess_worker.bridge.request_app_list(true);
                     }
                     Err(err) => {
-                        sess_worker.closed.store(true, Ordering::Relaxed);
+                        sess_worker.dialing.store(false, Ordering::Relaxed);
+                        if is_initial {
+                            sess_worker.closed.store(true, Ordering::Relaxed);
+                        }
                         let _ = sess_worker
                             .ui_tx
                             .try_send(SessionUiEvent::Disconnected(err));
                     }
                 }
             })
-            .map_err(|e| e.to_string())?;
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        if res.is_err() {
+            self.dialing.store(false, Ordering::Relaxed);
+        }
+        res
+    }
 
-        Ok(session)
+    pub fn suspend_for_idle(&self) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.suspended.store(true, Ordering::Relaxed);
+        self.connected.store(false, Ordering::Relaxed);
+        self.audio_player.stop();
+        self.bridge.disconnect();
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Relaxed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     pub fn target(&self) -> &str {

@@ -1,8 +1,99 @@
+import AVFoundation
 import Combine
 import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
+
+/// Keeps the iOS controller process and QUIC socket alive for up to 5 minutes when the user
+/// temporarily switches apps or locks the screen (`didEnterBackgroundNotification`), using
+/// `beginBackgroundTask` paired with a zero-amplitude `.mixWithOthers` `AVAudioEngine` loop
+/// so foreground media in other apps is never interrupted or ducked.
+private final class IOSBackgroundKeepAliveKeeper: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "ren.onekb.openuu.ios.bgkeepalive", qos: .utility)
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var silentEngine: AVAudioEngine?
+    private var silentPlayer: AVAudioPlayerNode?
+    private var isRunning: Bool = false
+
+    func start(onSystemExpiring: (@Sendable () -> Void)? = nil) {
+        Task { @MainActor in
+            self.beginUIBackgroundTask(onSystemExpiring: onSystemExpiring)
+        }
+        queue.async { [weak self] in
+            self?.startSilentAudioOnQueue()
+        }
+    }
+
+    func stop() {
+        Task { @MainActor in
+            self.endUIBackgroundTask()
+        }
+        queue.async { [weak self] in
+            self?.stopSilentAudioOnQueue()
+        }
+    }
+
+    @MainActor
+    private func beginUIBackgroundTask(onSystemExpiring: (@Sendable () -> Void)?) {
+        endUIBackgroundTask()
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "OpenUUControllerKeepAlive5Min") { [weak self] in
+            onSystemExpiring?()
+            Task { @MainActor [weak self] in
+                self?.endUIBackgroundTask()
+            }
+        }
+        bgTaskID = taskID
+    }
+
+    @MainActor
+    private func endUIBackgroundTask() {
+        guard bgTaskID != .invalid else { return }
+        let id = bgTaskID
+        bgTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    private func startSilentAudioOnQueue() {
+        guard !isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000) else {
+                return
+            }
+            buffer.frameLength = 16_000
+            if let ch = buffer.floatChannelData?[0] {
+                memset(ch, 0, Int(buffer.frameLength) * MemoryLayout<Float>.size)
+            }
+            let engine = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            player.volume = 0.0
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            engine.mainMixerNode.outputVolume = 0.0
+            try engine.start()
+            player.play()
+            player.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
+            silentEngine = engine
+            silentPlayer = player
+            isRunning = true
+        } catch {
+            stopSilentAudioOnQueue()
+        }
+    }
+
+    private func stopSilentAudioOnQueue() {
+        isRunning = false
+        silentPlayer?.stop()
+        silentEngine?.stop()
+        silentPlayer = nil
+        silentEngine = nil
+    }
+}
 
 enum MobileTab: Int, CaseIterable, Hashable {
     case connect = 0
@@ -227,8 +318,19 @@ private struct E2EConfig {
 
 @MainActor
 final class MobileSessionViewModel: ObservableObject {
-    @Published var selectedTab: MobileTab = .connect
-    @Published var phase: MobileConnectionPhase = .idle
+    @Published var selectedTab: MobileTab = .connect {
+        didSet {
+            updateIdleTimerState()
+        }
+    }
+    @Published var phase: MobileConnectionPhase = .idle {
+        didSet {
+            updateIdleTimerState()
+        }
+    }
+    @Published var hasActiveRemoteSession: Bool = false
+    @Published var isReconnectingInWorkspace: Bool = false
+    @Published var reconnectErrorText: String? = nil
     @Published var lastConnectWasAuthRejected: Bool = false
     @Published var statusMessage: String = L10n.t("vm.disconnected")
     @Published var linkBadge: String = ""
@@ -388,6 +490,17 @@ final class MobileSessionViewModel: ObservableObject {
     @Published var gestureFeedbackBadge: String?
     @Published var cursorPos: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @Published var cursorKind: String = "arrow"
+    @Published var cursorUpdateSeq: UInt64 = 0
+    @Published var autoImeOnIBeam: Bool = UserDefaults.standard.object(forKey: "openuu.ios.autoImeOnIBeam") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoImeOnIBeam, forKey: "openuu.ios.autoImeOnIBeam")
+        }
+    }
+    @Published var floatingImeDirectMode: Bool = UserDefaults.standard.object(forKey: "openuu.ios.floatingImeDirectMode") as? Bool ?? false {
+        didSet {
+            UserDefaults.standard.set(floatingImeDirectMode, forKey: "openuu.ios.floatingImeDirectMode")
+        }
+    }
     @Published var stickyModifiers: UInt32 = 0
     @Published var videoTelemetry: VideoStreamTelemetry = .empty
     @Published var notificationBanner: RemoteNotificationBanner?
@@ -444,7 +557,29 @@ final class MobileSessionViewModel: ObservableObject {
     private var lastConnectedTarget: String = ""
     private var lastConnectedPort: UInt16 = OpenUUConstants.defaultPort
     private var lastConnectedPin: String = ""
+    private var lastConnectWasDirect: Bool = false
+    private var savedHostDisplayName: String = ""
+    private var resumeBundleID: String? = nil
+    private var resumeAppName: String = ""
     private var autoOpenDesktopOnConnect: Bool = false
+
+    private static let backgroundKeepAliveSeconds: TimeInterval = 5 * 60
+    private let backgroundKeeper = IOSBackgroundKeepAliveKeeper()
+    private var isAppInBackground: Bool = false
+    private var backgroundEnteredAt: Date? = nil
+    private var backgroundTimeoutTask: Task<Void, Never>? = nil
+    private var autoReconnectTask: Task<Void, Never>? = nil
+    private var autoReconnectAttempt: Int = 0
+    private var pendingReconnectOnForeground: Bool = false
+    private var isSuspendingForBackground: Bool = false
+
+    var reconnectingHostTitle: String {
+        if !savedHostDisplayName.isEmpty {
+            return savedHostDisplayName
+        }
+        let formatted = DeviceCodeFormatter.formatInput(lastConnectedTarget)
+        return formatted.isEmpty ? "Host" : formatted
+    }
     private var currentLinkMode: String = ""
     private var currentLinkTransport: String?
     private var lastSentStreamQuality: ResolvedStreamQuality?
@@ -526,6 +661,9 @@ final class MobileSessionViewModel: ObservableObject {
         discoveryTask?.cancel()
         bannerDismissTask?.cancel()
         windowNoticeTask?.cancel()
+        backgroundTimeoutTask?.cancel()
+        autoReconnectTask?.cancel()
+        backgroundKeeper.stop()
         for obs in pasteboardObservers {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -637,11 +775,197 @@ final class MobileSessionViewModel: ObservableObject {
         }
         let o2 = center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.phase.isConnected else { return }
-                self.pushLocalClipboardToHost(silent: true)
+                guard let self else { return }
+                self.handleAppReturnedToForeground()
+                if self.phase.isConnected {
+                    self.pushLocalClipboardToHost(silent: true)
+                }
             }
         }
-        pasteboardObservers = [o1, o2]
+        let o3 = center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAppDidEnterBackground()
+            }
+        }
+        let o4 = center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAppReturnedToForeground()
+            }
+        }
+        pasteboardObservers = [o1, o2, o3, o4]
+    }
+
+    private func updateIdleTimerState() {
+        let keepAwake = !isAppInBackground && phase.isConnected && selectedTab == .remote
+        if UIApplication.shared.isIdleTimerDisabled != keepAwake {
+            UIApplication.shared.isIdleTimerDisabled = keepAwake
+        }
+    }
+
+    private func captureResumeWindowTarget() {
+        if pendingFullDesktopSelect || selectedWindowID == OpenUUConstants.fullDesktopWindowID {
+            resumeBundleID = OpenUUConstants.fullDesktopBundleID
+            resumeAppName = L10n.t("ws.full_desktop_title")
+            return
+        }
+        if selectedWindowID != 0 {
+            if let matchedApp = remoteApps.first(where: { app in
+                app.windows.contains(where: { $0.window_id == selectedWindowID })
+            }) {
+                resumeBundleID = matchedApp.bundle_id
+                resumeAppName = matchedApp.name
+            } else if let win = remoteWindows.first(where: { $0.window_id == selectedWindowID }),
+                      let matchedByTitle = remoteApps.first(where: { !$0.name.isEmpty && win.title.contains($0.name) }) {
+                resumeBundleID = matchedByTitle.bundle_id
+                resumeAppName = matchedByTitle.name
+            }
+        } else if userPausedAtLauncherBox.value {
+            resumeBundleID = nil
+            resumeAppName = ""
+        }
+    }
+
+    private func handleAppDidEnterBackground() {
+        guard !isAppInBackground else { return }
+        isAppInBackground = true
+        updateIdleTimerState()
+
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+
+        guard hasActiveRemoteSession else { return }
+        captureResumeWindowTarget()
+
+        if phase.isConnected || phase.isConnecting {
+            backgroundEnteredAt = Date()
+            appendLog(L10n.t("vm.log_bg_keepalive"))
+            backgroundKeeper.start()
+            backgroundTimeoutTask?.cancel()
+            backgroundTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(Self.backgroundKeepAliveSeconds))
+                guard let self, !Task.isCancelled, self.isAppInBackground, self.hasActiveRemoteSession else { return }
+                self.suspendSessionAfterBackgroundTimeout()
+            }
+        } else {
+            pendingReconnectOnForeground = true
+        }
+    }
+
+    private func suspendSessionAfterBackgroundTimeout() {
+        captureResumeWindowTarget()
+        isSuspendingForBackground = true
+        bridge.disconnect()
+        prepareWorkspaceForReconnect(status: L10n.t("reconnect.suspended"))
+        isSuspendingForBackground = false
+        pendingReconnectOnForeground = true
+        backgroundKeeper.stop()
+        appendLog(L10n.t("vm.log_bg_timeout"))
+    }
+
+    private func handleAppReturnedToForeground() {
+        let enteredAt = backgroundEnteredAt
+        let wasBackground = isAppInBackground
+        isAppInBackground = false
+        backgroundEnteredAt = nil
+        backgroundTimeoutTask?.cancel()
+        backgroundTimeoutTask = nil
+        backgroundKeeper.stop()
+        updateIdleTimerState()
+
+        guard hasActiveRemoteSession else { return }
+
+        if phase.isConnected {
+            if wasBackground {
+                syncStreamQualityToHost(force: true)
+                syncMobileViewportToHost(force: true)
+                requestKeyframeNow()
+                bridge.requestAppList()
+            }
+            return
+        }
+
+        // Disconnected while backgrounded (either 5-min timeout expired or OS reclaimed socket while screen was off)
+        if let enteredAt, Date().timeIntervalSince(enteredAt) >= Self.backgroundKeepAliveSeconds {
+            appendLog(L10n.t("vm.log_bg_timeout"))
+        }
+        if pendingReconnectOnForeground || (!phase.isConnecting && isReconnectingInWorkspace) {
+            pendingReconnectOnForeground = false
+            autoReconnectAttempt = 0
+            retryReconnectNow()
+        }
+    }
+
+    private func prepareWorkspaceForReconnect(status: String) {
+        audioPlayer.stop()
+        releaseAllPopoverRenderers()
+        activePopovers = []
+        gestureFeedbackBadge = nil
+        linkBadge = L10n.t("vm.handshaking")
+        linkRttMs = 0
+        currentLinkMode = ""
+        currentLinkTransport = nil
+        lastSentViewportKey = ""
+        lastSentStreamQuality = nil
+        stickyModifiers = 0
+        videoRenderer.setWanJitterMode(false)
+        isReconnectingInWorkspace = true
+        statusMessage = status
+    }
+
+    func retryReconnectNow() {
+        guard hasActiveRemoteSession, !lastConnectedTarget.isEmpty else { return }
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        lastConnectWasAuthRejected = false
+        reconnectErrorText = nil
+        isReconnectingInWorkspace = true
+        performAutoReconnectDial()
+    }
+
+    private func scheduleAutoReconnect(immediate: Bool) {
+        guard hasActiveRemoteSession, !lastConnectedTarget.isEmpty, !lastConnectWasAuthRejected else { return }
+        if isAppInBackground {
+            pendingReconnectOnForeground = true
+            return
+        }
+        autoReconnectTask?.cancel()
+        let attempt = autoReconnectAttempt
+        autoReconnectAttempt += 1
+        let delayMs: Int = immediate ? 350 : min(5000, 1200 * max(1, min(4, attempt)))
+        autoReconnectTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard let self, !Task.isCancelled, self.hasActiveRemoteSession, !self.isAppInBackground, !self.phase.isConnected else {
+                return
+            }
+            self.performAutoReconnectDial()
+        }
+    }
+
+    private func performAutoReconnectDial() {
+        guard hasActiveRemoteSession, !lastConnectedTarget.isEmpty else { return }
+        isReconnectingInWorkspace = true
+        reconnectErrorText = nil
+        connectingStartedAt = Date()
+        let label = reconnectingHostTitle
+        let msg = L10n.f("reconnect.title", label)
+        phase = .connecting(msg)
+        statusMessage = msg
+        linkBadge = L10n.t("vm.handshaking")
+        appendLog(L10n.f("vm.log_auto_reconnect", label))
+
+        let ok: Bool
+        if lastConnectWasDirect && tailscaleMode == 0 {
+            ok = bridge.connectClient(hostIP: lastConnectedTarget, port: lastConnectedPort, pin: lastConnectedPin)
+        } else {
+            ok = bridge.connectSmart(target: lastConnectedTarget, defaultPort: lastConnectedPort, pin: lastConnectedPin)
+        }
+        if !ok {
+            connectingStartedAt = nil
+            reconnectErrorText = L10n.t("vm.err_invalid_params")
+            phase = .error(L10n.t("vm.err_invalid_params"))
+        }
     }
 
     private func startDiscoveryPolling() {
@@ -680,11 +1004,27 @@ final class MobileSessionViewModel: ObservableObject {
     func connectSmart(target: String, port: UInt16 = OpenUUConstants.defaultPort, pin: String = "", autoOpenDesktop: Bool = false) {
         let cleanTarget = DeviceCodeFormatter.sanitizeForUse(target)
         guard !cleanTarget.isEmpty else { return }
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        backgroundTimeoutTask?.cancel()
+        backgroundTimeoutTask = nil
+        backgroundKeeper.stop()
+        pendingReconnectOnForeground = false
+        autoReconnectAttempt = 0
+        reconnectErrorText = nil
+        if cleanTarget != lastConnectedTarget {
+            hasActiveRemoteSession = false
+            isReconnectingInWorkspace = false
+            savedHostDisplayName = ""
+            resumeBundleID = nil
+            resumeAppName = ""
+        }
         clearWindowTrackingState()
         lastConnectWasAuthRejected = false
         lastConnectedTarget = cleanTarget
         lastConnectedPort = port
         lastConnectedPin = pin
+        lastConnectWasDirect = false
         autoOpenDesktopOnConnect = autoOpenDesktop
         connectingStartedAt = Date()
         let pretty = DeviceCodeFormatter.formatInput(cleanTarget)
@@ -707,11 +1047,27 @@ final class MobileSessionViewModel: ObservableObject {
         }
         let cleanIP = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanIP.isEmpty else { return }
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        backgroundTimeoutTask?.cancel()
+        backgroundTimeoutTask = nil
+        backgroundKeeper.stop()
+        pendingReconnectOnForeground = false
+        autoReconnectAttempt = 0
+        reconnectErrorText = nil
+        if cleanIP != lastConnectedTarget {
+            hasActiveRemoteSession = false
+            isReconnectingInWorkspace = false
+            savedHostDisplayName = ""
+            resumeBundleID = nil
+            resumeAppName = ""
+        }
         clearWindowTrackingState()
         lastConnectWasAuthRejected = false
         lastConnectedTarget = cleanIP
         lastConnectedPort = port
         lastConnectedPin = pin
+        lastConnectWasDirect = true
         autoOpenDesktopOnConnect = false
         connectingStartedAt = Date()
         phase = .connecting(L10n.f("vm.connecting_direct", cleanIP, port))
@@ -737,9 +1093,24 @@ final class MobileSessionViewModel: ObservableObject {
     }
 
     func disconnect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        backgroundTimeoutTask?.cancel()
+        backgroundTimeoutTask = nil
+        backgroundKeeper.stop()
+        hasActiveRemoteSession = false
+        isReconnectingInWorkspace = false
+        reconnectErrorText = nil
+        pendingReconnectOnForeground = false
+        autoReconnectAttempt = 0
+        resumeBundleID = nil
+        resumeAppName = ""
+        savedHostDisplayName = ""
         bridge.disconnect()
         resetSessionState()
+        videoRenderer.flushAndRemoveImage()
         connectingStartedAt = nil
+        selectedTab = .connect
         phase = .idle
         statusMessage = L10n.t("vm.disconnected_done")
         appendLog(L10n.t("vm.log_user_disconnect"))
@@ -1063,6 +1434,8 @@ final class MobileSessionViewModel: ObservableObject {
 
     func openRemoteApp(bundleID: String, appName: String, windowID: UInt32 = 0) {
         appendLog(L10n.f("vm.log_open_app", appName, bundleID))
+        resumeBundleID = bundleID
+        resumeAppName = appName
         userPausedAtLauncherBox.value = false
         showAppLauncher = false
         if let app = remoteApps.first(where: { $0.bundle_id == bundleID }) {
@@ -1214,6 +1587,8 @@ final class MobileSessionViewModel: ObservableObject {
             windowHistory.removeAll { $0 == prev }
             windowHistory.append(prev)
         }
+        resumeBundleID = nil
+        resumeAppName = ""
         userPausedAtLauncherBox.value = true
         dragTargetWindowID = 0
         dragTargetRelX = 0
@@ -1941,8 +2316,19 @@ final class MobileSessionViewModel: ObservableObject {
                 .components(separatedBy: " (")
                 .first?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Mac"
+            let resolvedHost = hostName.isEmpty ? "Mac" : hostName
+            let wasReconnecting = hasActiveRemoteSession && isReconnectingInWorkspace
+            autoReconnectTask?.cancel()
+            autoReconnectTask = nil
+            autoReconnectAttempt = 0
+            pendingReconnectOnForeground = false
+            reconnectErrorText = nil
+            lastConnectWasAuthRejected = false
+            hasActiveRemoteSession = true
+            isReconnectingInWorkspace = false
+            savedHostDisplayName = resolvedHost
             connectingStartedAt = nil
-            phase = .connected(hostName.isEmpty ? "Mac" : hostName)
+            phase = .connected(resolvedHost)
             audioPlayer.setMuted(!remoteAudioEnabled)
             bridge.sendAudioControl(enabled: remoteAudioEnabled, muteHost: muteHostAudio)
             syncStreamQualityToHost(force: true)
@@ -1950,7 +2336,7 @@ final class MobileSessionViewModel: ObservableObject {
             let remoteDevID = identity?.trusted_peers.first?.device_id ?? ""
             if !lastConnectedTarget.isEmpty {
                 deviceBook.recordConnectedHost(
-                    remoteName: hostName,
+                    remoteName: resolvedHost,
                     remoteDeviceID: remoteDevID,
                     target: lastConnectedTarget,
                     port: lastConnectedPort,
@@ -1965,23 +2351,48 @@ final class MobileSessionViewModel: ObservableObject {
             if autoOpenDesktopOnConnect {
                 autoOpenDesktopOnConnect = false
                 openFullDesktop()
+            } else if wasReconnecting, let bid = resumeBundleID, !bid.isEmpty {
+                activeWindowIDBox.value = 0
+                clearWindowTrackingState()
+                openRemoteApp(bundleID: bid, appName: resumeAppName.isEmpty ? resolvedHost : resumeAppName)
             }
         } else if msg.hasPrefix("connect failed:") {
             let rawReason = msg.replacingOccurrences(of: "connect failed:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
             let reason = L10n.translateCoreMessage(rawReason)
-            resetSessionState()
+            let isAuthRejected = rawReason.contains("设备代码不存在或访问密码错误")
             connectingStartedAt = nil
-            lastConnectWasAuthRejected = rawReason.contains("设备代码不存在或访问密码错误")
-            phase = .error(reason)
+            lastConnectWasAuthRejected = isAuthRejected
             if e2eConfig != nil {
                 writeE2ELog("E2E_CONNECT_FAILED reason=\(rawReason)")
             }
+            if hasActiveRemoteSession {
+                prepareWorkspaceForReconnect(status: reason)
+                reconnectErrorText = reason
+                phase = .error(reason)
+                if !isAuthRejected {
+                    scheduleAutoReconnect(immediate: false)
+                }
+            } else {
+                resetSessionState()
+                phase = .error(reason)
+            }
         } else if msg.contains("disconnected") {
-            resetSessionState()
             connectingStartedAt = nil
-            phase = .idle
             if e2eConfig != nil {
                 writeE2ELog("E2E_DISCONNECTED raw=\(msg)")
+            }
+            if hasActiveRemoteSession {
+                captureResumeWindowTarget()
+                prepareWorkspaceForReconnect(status: localized)
+                phase = .connecting(L10n.f("reconnect.title", reconnectingHostTitle))
+                if isAppInBackground || isSuspendingForBackground {
+                    pendingReconnectOnForeground = true
+                } else {
+                    scheduleAutoReconnect(immediate: autoReconnectAttempt == 0)
+                }
+            } else {
+                resetSessionState()
+                phase = .idle
             }
         } else if phase.isConnecting {
             phase = .connecting(localized)
@@ -2044,9 +2455,9 @@ final class MobileSessionViewModel: ObservableObject {
             handleWindowTopology(evt.windows ?? [])
 
         case "cursor":
-            if let kind = evt.kind, !kind.isEmpty {
-                cursorKind = kind
-            }
+            let nextKind = (evt.kind?.isEmpty == false) ? evt.kind! : "arrow"
+            cursorKind = nextKind
+            cursorUpdateSeq &+= 1
 
         case "clipboard_sync":
             let hash = evt.content_hash ?? ""

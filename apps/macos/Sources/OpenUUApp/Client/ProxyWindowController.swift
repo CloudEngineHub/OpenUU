@@ -1081,8 +1081,13 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func presentFrame(_ packet: EncodedVideoPacket) {
+        interactiveView.setReconnectingState(false, message: "")
         syncRemoteFrameSize(windowID: packet.windowID, width: packet.width, height: packet.height)
         renderer.enqueue(packet: packet)
+    }
+
+    func setReconnectingState(_ reconnecting: Bool, message: String) {
+        interactiveView.setReconnectingState(reconnecting, message: message)
     }
 
     func applyCursor(kind: String) {
@@ -1225,6 +1230,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private let debugHUD = DebugStatsHUDView()
     private let scaleBadge = ScaleHUDView()
     private let dropOverlay = FileDropOverlayView()
+    private let reconnectOverlay = ReconnectLoadingOverlayView()
     private var scaleBadgeHideTask: Task<Void, Never>?
     private var isDebugHUDEnabled = false
     private var isDebugHUDOnRight = false
@@ -1279,6 +1285,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
         dropOverlay.isHidden = true
         addSubview(dropOverlay)
+        reconnectOverlay.isHidden = true
+        addSubview(reconnectOverlay)
         registerForDraggedTypes([.fileURL])
 
         renderer.onTelemetryUpdated = { [weak self] snapshot in
@@ -1356,6 +1364,23 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     func setHostScreenPower(_ state: HostScreenPowerSnapshot) {
         hoverBar.setHostScreenPower(state)
+    }
+
+    func setReconnectingState(_ reconnecting: Bool, message: String) {
+        if isFloatingPopover {
+            reconnectOverlay.isHidden = true
+            reconnectOverlay.setAnimating(false)
+            return
+        }
+        if reconnecting {
+            releaseAllTrackedKeys()
+            reconnectOverlay.setMessage(message)
+            reconnectOverlay.isHidden = false
+            reconnectOverlay.setAnimating(true)
+        } else if !reconnectOverlay.isHidden {
+            reconnectOverlay.setAnimating(false)
+            reconnectOverlay.isHidden = true
+        }
     }
 
     func setSystemShortcutCapture(enabled: Bool, active: Bool, needsPermission: Bool) {
@@ -1635,6 +1660,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         debugHUD.frame = debugHUDFrame(onRight: isDebugHUDOnRight)
         scaleBadge.frame = scaleBadgeFrame()
         dropOverlay.frame = bounds
+        reconnectOverlay.frame = bounds
     }
 
     // MARK: - NSDraggingDestination (Drag-and-Drop Files/Images into Remote Window)
@@ -2803,5 +2829,74 @@ private final class FileDropOverlayView: NSView {
         let ph: CGFloat = 42
         pill.frame = NSRect(x: (bounds.width - pw) / 2, y: (bounds.height - ph) / 2, width: pw, height: ph)
         label.frame = NSRect(x: 12, y: (ph - 20) / 2, width: pw - 24, height: 20)
+    }
+}
+
+/// Translucent loading overlay displayed inside open remote proxy windows while auto-reconnecting.
+private final class ReconnectLoadingOverlayView: NSView {
+    private let card = NSView()
+    private let spinner = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+
+        card.wantsLayer = true
+        card.layer?.backgroundColor = NSColor(calibratedRed: 0.10, green: 0.10, blue: 0.13, alpha: 0.96).cgColor
+        card.layer?.cornerRadius = 14
+        card.layer?.borderWidth = 1.0
+        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        addSubview(card)
+
+        spinner.style = .spinning
+        spinner.controlSize = .regular
+        spinner.isDisplayedWhenStopped = false
+        spinner.appearance = NSAppearance(named: .darkAqua)
+        card.addSubview(spinner)
+
+        label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = NSColor(calibratedWhite: 0.96, alpha: 1.0)
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingMiddle
+        card.addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setMessage(_ text: String) {
+        label.stringValue = text
+        needsLayout = true
+    }
+
+    func setAnimating(_ animating: Bool) {
+        if animating {
+            spinner.startAnimation(nil)
+        } else {
+            spinner.stopAnimation(nil)
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        self
+    }
+
+    override func layout() {
+        super.layout()
+        let textW = ceil(label.intrinsicContentSize.width) + 44
+        let cw: CGFloat = min(max(240, textW), max(240, bounds.width - 36))
+        let ch: CGFloat = 86
+        card.frame = NSRect(
+            x: (bounds.width - cw) / 2,
+            y: (bounds.height - ch) / 2,
+            width: cw,
+            height: ch
+        )
+        let spSize: CGFloat = 22
+        spinner.frame = NSRect(x: (cw - spSize) / 2, y: ch - spSize - 16, width: spSize, height: spSize)
+        label.frame = NSRect(x: 16, y: 14, width: max(0, cw - 32), height: 20)
     }
 }

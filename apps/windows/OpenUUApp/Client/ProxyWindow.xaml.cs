@@ -193,12 +193,15 @@ public partial class ProxyWindow : Window
             ApplyVideoScalingMode();
             HevcNoticePanel.Visibility = Visibility.Collapsed;
             ConnectingPlaceholder.Visibility = Visibility.Collapsed;
+            SetReconnectingState(false, "");
         };
         Renderer.OnRequestKeyframe = wid => _bridge.RequestKeyframe(wid);
         Renderer.OnTelemetryUpdated = snap =>
         {
             Dispatcher.BeginInvoke(() =>
             {
+                if (ReconnectingOverlay.Visibility == Visibility.Visible)
+                    SetReconnectingState(false, "");
                 _lastTelemetry = snap;
                 if (_isDebugHudEnabled && !IsFloatingPopover)
                     UpdateHudDisplay(snap, isIdle: false);
@@ -2604,6 +2607,28 @@ public partial class ProxyWindow : Window
     private void MuteAudioBtn_Click(object sender, RoutedEventArgs e)
     {
         OnToggleAudioMute?.Invoke();
+    }
+
+    public void SetReconnectingState(bool reconnecting, string message)
+    {
+        if (IsFloatingPopover)
+        {
+            ReconnectingProgressBar.IsIndeterminate = false;
+            ReconnectingOverlay.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (reconnecting)
+        {
+            ReleaseAllTrackedKeys();
+            ReconnectingText.Text = message ?? "";
+            ReconnectingProgressBar.IsIndeterminate = true;
+            ReconnectingOverlay.Visibility = Visibility.Visible;
+        }
+        else if (ReconnectingOverlay.Visibility != Visibility.Collapsed)
+        {
+            ReconnectingProgressBar.IsIndeterminate = false;
+            ReconnectingOverlay.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void CloseStreamBtn_Click(object sender, RoutedEventArgs e)

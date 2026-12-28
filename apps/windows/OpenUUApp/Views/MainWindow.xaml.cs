@@ -149,6 +149,7 @@ public partial class MainWindow : Window
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
             int roundPref = Win32Interop.DWMWCP_ROUND;
             Win32Interop.DwmSetWindowAttribute(hwnd, Win32Interop.DWMWA_WINDOW_CORNER_PREFERENCE, ref roundPref, sizeof(int));
+            RegisterDisplayPowerNotifications(hwnd);
         };
 
         StateChanged += (_, _) => UpdateMaxRestoreIcon();
@@ -3831,5 +3832,68 @@ public partial class MainWindow : Window
             DiagHealthLevel.Warning => (DiagRgb(255, 251, 235), DiagRgb(253, 230, 138), DiagRgb(217, 119, 6)),
             _ => (DiagRgb(254, 242, 242), DiagRgb(254, 202, 202), DiagRgb(220, 38, 38))
         };
+    }
+
+    // ========================================================================
+    // Display Power (Screen Off / Screen On) 5-Minute Keepalive Hook
+    // ========================================================================
+
+    private IntPtr _displayPowerNotifyHandle;
+    private static readonly Guid GuidConsoleDisplayState = new("6fe69556-704a-47a0-8f24-c28d936fda47");
+    private const int WmPowerBroadcast = 0x0218;
+    private const int PbtPowerSettingChange = 0x8013;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct PowerBroadcastSettingHeader
+    {
+        public Guid PowerSetting;
+        public uint DataLength;
+        public byte Data;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+    private void RegisterDisplayPowerNotifications(IntPtr hwnd)
+    {
+        try
+        {
+            Guid guid = GuidConsoleDisplayState;
+            _displayPowerNotifyHandle = RegisterPowerSettingNotification(hwnd, ref guid, 0 /* DEVICE_NOTIFY_WINDOW_HANDLE */);
+            HwndSource.FromHwnd(hwnd)?.AddHook(DisplayPowerWndProc);
+            Closed += (_, _) =>
+            {
+                if (_displayPowerNotifyHandle != IntPtr.Zero)
+                {
+                    UnregisterPowerSettingNotification(_displayPowerNotifyHandle);
+                    _displayPowerNotifyHandle = IntPtr.Zero;
+                }
+            };
+        }
+        catch
+        {
+        }
+    }
+
+    private IntPtr DisplayPowerWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmPowerBroadcast && (int)wParam.ToInt64() == PbtPowerSettingChange && lParam != IntPtr.Zero)
+        {
+            try
+            {
+                var setting = System.Runtime.InteropServices.Marshal.PtrToStructure<PowerBroadcastSettingHeader>(lParam);
+                if (setting.PowerSetting == GuidConsoleDisplayState && setting.DataLength >= 1)
+                {
+                    _state.HandleControllerDisplayPowerState(setting.Data);
+                }
+            }
+            catch
+            {
+            }
+        }
+        return IntPtr.Zero;
     }
 }

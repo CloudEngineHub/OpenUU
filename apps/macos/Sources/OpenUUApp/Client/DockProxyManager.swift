@@ -992,6 +992,13 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
                 DragOutTransferCoordinator.shared.markTransferFailed(blobID: blobID)
             }
 
+        case .setReconnecting:
+            let reconnecting = msg.boolValue ?? false
+            let text = msg.stringValue ?? ""
+            for ctrl in proxyWindows.values where !ctrl.isFloatingPopover {
+                ctrl.setReconnectingState(reconnecting, message: text)
+            }
+
         case .yieldActivation:
             if #available(macOS 14.0, *), let targetPID = msg.targetPID, targetPID > 0,
                let targetApp = NSRunningApplication(processIdentifier: targetPID) {

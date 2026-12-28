@@ -261,16 +261,29 @@ class MainActivity : ComponentActivity() {
         if (!BuildConfig.OPENUU_PLAY) handleE2ELaunchIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.onControllerForegrounded()
+    }
+
     override fun onResume() {
         super.onResume()
         L10n.refreshSystemLocale()
         if (BuildConfig.OPENUU_PLAY) viewModel.setControllerResumed(true)
         else viewModel.refreshAccessibilityStatus()
+        viewModel.onControllerForegrounded()
     }
 
     override fun onPause() {
         if (BuildConfig.OPENUU_PLAY) viewModel.setControllerResumed(false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            viewModel.onControllerBackgrounded()
+        }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

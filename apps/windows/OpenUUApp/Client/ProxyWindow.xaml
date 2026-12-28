@@ -92,6 +92,38 @@
                                HorizontalAlignment="Center" />
                 </StackPanel>
             </StackPanel>
+
+            <!-- Auto-Reconnect Loading Overlay over preserved last frame -->
+            <Border x:Name="ReconnectingOverlay"
+                    Background="#A609090B"
+                    Visibility="Collapsed">
+                <Border HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        MaxWidth="360"
+                        Padding="22,18"
+                        CornerRadius="14"
+                        Background="#F21A1A20"
+                        BorderBrush="#38FFFFFF"
+                        BorderThickness="1">
+                    <StackPanel HorizontalAlignment="Center">
+                        <ProgressBar x:Name="ReconnectingProgressBar"
+                                     IsIndeterminate="False"
+                                     Width="148"
+                                     Height="3"
+                                     Foreground="#F4F4F6"
+                                     Background="#33FFFFFF"
+                                     BorderThickness="0"
+                                     Margin="0,0,0,12" />
+                        <TextBlock x:Name="ReconnectingText"
+                                   Text=""
+                                   Foreground="#F4F4F6"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+            </Border>
         </Grid>
 
         <!-- Translucent Top-Edge Hover Titlebar Capsule (sibling outside InteractiveSurface so drag/click never leaks into remote mouse injection) -->

@@ -32,7 +32,7 @@ struct MobileMainView: View {
     @State private var showGlobalSettingsSheet = false
 
     private var isShowingRemote: Bool {
-        viewModel.selectedTab == .remote && viewModel.phase.isConnected
+        viewModel.selectedTab == .remote && (viewModel.phase.isConnected || viewModel.hasActiveRemoteSession)
     }
 
     private var isImmersiveFromState: Bool {

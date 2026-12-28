@@ -111,6 +111,7 @@ struct ParentToProxyControl: Codable, Sendable {
         case dragOutProgress
         case dragOutCompleted
         case dragOutFailed
+        case setReconnecting
         case yieldActivation
         case terminate
     }

@@ -4,6 +4,46 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.13.1-exp.1] - 2026-12-27 (Beta Pre-release)
+
+### English
+
+**Added mobile floating input box & decoupled virtual shortcut drawer ([#106](https://github.com/onekb/OpenUU/issues/106)), automatic keyboard popup when tapping remote text fields (`I`-beam cursor), and 5-minute background/screen-off keep-alive with in-place auto-reconnect across all platforms.**
+
+#### 1. Mobile Floating Input Box & Decoupled Virtual Shortcut Drawer ([#106](https://github.com/onekb/OpenUU/issues/106), Android & iOS)
+- **Decoupled IME Focus & Full-Size Video Canvas.** Uncoupled `DirectRemoteImeHost` / `DirectRemoteIMEHost` from the virtual shortcut key panel so collapsing or closing the shortcut drawer never drops system soft-keyboard focus. Opening the keyboard no longer vertically squashes the remote video canvas; instead, a smart canvas lift smoothly shifts the viewport upward only when the tapped focus point would be occluded by the keyboard while preserving exact touch hit-testing coordinates.
+- **Floating Input Capsule (`Box` ⇄ `Direct` One-Tap Switch).** Tapping **Keyboard** (or 3-finger tap) now opens the system keyboard with a sleek translucent **Floating Input Capsule** hovering directly above it (without auto-expanding the multi-row `F1–F12` panel):
+  - **Floating Box Mode (Default):** Visible native editable input box supporting multi-word Pinyin composition, continuous voice dictation sentence revision, and local cursor editing; tap **Send** (or the soft keyboard's Send/Return key) to commit text to the remote host. When the floating box is empty, pressing soft-keyboard Backspace (`⌫`) or Return (`⏎`) passes directly through to the remote host.
+  - **Direct Live Mode:** One-tap switch to real-time character/voice pass-through with live IME composition preview inside the capsule.
+  - **Secondary Floating Shortcut Drawer:** Tap the `⌨️` button on the floating capsule to independently expand or collapse `Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / Arrows / F1–F12`.
+
+#### 2. Automatic Keyboard Popup on Remote Text Input Click (`I`-Beam Cursor)
+- **Post-Click Host Cursor Confirmation (macOS & Windows Hosts).** `InputInjector` on macOS and Windows now emits an authoritative cursor receipt on left `mouseUp` and re-samples at `+45 ms` and `+85–100 ms` before `SilentMode` restores the host pointer, reliably catching asynchronous `ibeam` cursor updates in Electron / Chromium apps (Antigravity, Cursor, VS Code, browsers) even in direct-touch modes without prior hover movement.
+- **Zero-False-Trigger Mobile Auto-Popup (Android & iOS).** Single-tapping a remote text input (`ibeam` / `text` cursor) automatically opens the Floating Input Capsule and system soft keyboard (while scrolling, dragging, pinching, and right-clicking never trigger it). Includes an **Auto-open keyboard on text fields** toggle (enabled by default) in the mobile Session Control menu and backward compatibility with older Hosts.
+
+#### 3. 5-Minute Background / Screen-Off Keep-Alive, Idle Auto-Suspend & In-Place Auto-Reconnect
+- **5-Minute Temporary Keep-Alive & Auto-Suspend.** Active controller sessions now stay alive for up to **5 minutes** across temporary app switches, browser tab backgrounding, display sleep, or screen lock (via `ControllerKeepAliveService` on Android, `beginBackgroundTask` on iOS, display/session power observers on macOS, Windows, and Linux, and Page Visibility timers on Web), then cleanly suspend at the 5-minute mark to save battery and bandwidth.
+- **In-Place Workspace & Proxy Window Auto-Reconnect.** Returning to the app or waking/unlocking the screen automatically reconnects and restores active remote windows **in place** with a non-disruptive reconnecting overlay over the preserved workspace/proxy window instead of dropping back to the home device list (with automatic stop on authentication rejection).
+
+### 简体中文
+
+**新增移动端悬浮浮动输入框与虚拟快捷键抽屉解耦（[#106](https://github.com/onekb/OpenUU/issues/106)）、点击远端输入框（`I` 字光标）自动弹出手机输入法，以及全平台切后台/息屏 5 分钟临时保活、超时暂挂与原位无感自动重连。**
+
+#### 1. 移动端悬浮浮动输入框与虚拟快捷键解耦（[#106](https://github.com/onekb/OpenUU/issues/106)，Android & iOS）
+- **输入法焦点解耦与原比例不挤压画面。** 将系统输入法宿主与虚拟快捷键面板彻底解耦，收起虚拟快捷键抽屉不会卸载或丢失系统输入法焦点；呼出软键盘时不再纵向硬挤压远端视频画面，仅当点击位置位于下半屏会被软键盘遮挡时（如 Antigravity / Cursor / 微信底部输入框）才平滑上移画布露出目标区域，并保持触控坐标精准对齐。
+- **悬浮输入胶囊（`浮动框` ⇄ `直通` 一键切换）。** 点击「键盘」（或三指轻点）默认仅弹出系统软键盘与贴合在键盘上方的半透明**浮动输入胶囊**（不再默认展开多行 `F1–F12` 面板）：
+  - **浮动框模式（默认）：** 原生可见浮动输入框，完整支持长句拼音、连续语音转文字整句修正与本地光标编辑，点击**「发送」**（或软键盘发送/回车键）一键上屏并清空；**当浮动框为空时**，按软键盘退格 `⌫` 或回车 `⏎` 直接透传至远端电脑删字或换行提交。
+  - **直通模式：** 点击左侧胶囊即可切换为逐字实时直通上屏，并在胶囊内实时显示拼音组合预览。
+  - **二级浮动快捷键抽屉：** 点击胶囊右侧 `⌨️` 按钮可按需独立展开/收起 `Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / 方向键 / F1–F12` 快捷面板，亦可单独收起软键盘仅保留快捷面板。
+
+#### 2. 点击远端输入框（`I` 字光标）自动弹出输入法
+- **被控端点击后光标延迟重采样确认（macOS & Windows）。** macOS 与 Windows `InputInjector` 在左键 `mouseUp` 时立即回传当前光标形状，并在静默模式（`SilentMode`）归位物理鼠标前（`+45 ms`、`+85–100 ms`）补采光标状态，解决手机直触点击无前置 Hover 以及 Electron / Chromium 应用（Antigravity、Cursor、VS Code、浏览器）异步切换 `ibeam` 光标导致的漏检问题。
+- **移动端防误触自动呼出（Android & iOS）。** 单指轻点远端可输入区域（确认 `ibeam` / `text` 光标）后自动弹出浮动输入框与系统输入法（滑动滚屏、拖拽、双指缩放、长按右键均不触发），兼容旧版被控端，并在移动端会话控制菜单中提供**「点击输入框自动弹出输入法」**开关（默认开启）。
+
+#### 3. 全平台切后台 / 息屏 5 分钟临时保活、超时自动暂挂与原位重连恢复
+- **5 分钟临时保活与超时节能暂挂。** 控制端在临时切后台、浏览器切标签页、显示器休眠或锁屏时（Android `ControllerKeepAliveService` 前台保活服务、iOS 后台任务、macOS / Windows / Linux 息屏与会话锁监听、Web 页面可见性计时），自动维持当前远控连接最多 **5 分钟**；满 5 分钟仍未唤醒则自动暂挂断连以节省电量与中继流量。
+- **原位无感自动重连与窗口恢复。** 切回前台或亮屏解锁后自动发起重连，在原远控工作区或桌面代理窗口内直接显示轻量重连浮层并自动恢复先前打开的远程窗口，不再退回首页设备列表（若鉴权/PIN 失效则明确提示并停止盲目重试）。
+
 ## [v0.13.0] - 2026-12-25
 
 ### English

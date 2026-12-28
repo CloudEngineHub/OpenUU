@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.SurfaceTexture
 import android.os.Build
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -19,6 +20,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -55,6 +57,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -165,6 +168,7 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -236,6 +240,12 @@ fun RemoteWorkspaceView(
     modifier: Modifier = Modifier
 ) {
     val connectionPhase by viewModel.connectionPhase.collectAsState()
+    val isReconnectingInWorkspace by viewModel.isReconnectingInWorkspace.collectAsState()
+    val reconnectErrorText by viewModel.reconnectErrorText.collectAsState()
+    val reconnectAuthRejected by viewModel.reconnectAuthRejected.collectAsState()
+    val reconnectingHostTitle by viewModel.reconnectingHostTitle.collectAsState()
+    val connectingStartedElapsedMs by viewModel.connectingStartedElapsedMs.collectAsState()
+    val statusMessage by viewModel.statusMessage.collectAsState()
     val linkBadge by viewModel.linkBadge.collectAsState()
     val linkRttMs by viewModel.linkRttMs.collectAsState()
     val remoteApps by viewModel.remoteApps.collectAsState()
@@ -265,11 +275,21 @@ fun RemoteWorkspaceView(
     val manualFullscreen by viewModel.manualFullscreen.collectAsState()
     val cursorPos by viewModel.cursorPos.collectAsState()
     val cursorKind by viewModel.cursorKind.collectAsState()
+    val cursorUpdateSeq by viewModel.cursorUpdateSeq.collectAsState()
+    val autoImeOnIBeam by viewModel.autoImeOnIBeam.collectAsState()
+    val floatingImeDirectMode by viewModel.floatingImeDirectMode.collectAsState()
     val stickyModifiers by viewModel.stickyModifiers.collectAsState()
     val videoTelemetry by viewModel.videoTelemetry.collectAsState()
 
     val hostName = (connectionPhase as? ConnectionPhase.Connected)?.hostName ?: "Mac"
-    var showKeyboardDock by remember { mutableStateOf(false) }
+    var showFloatingInputBar by remember { mutableStateOf(false) }
+    var showAuxKeyPanel by remember { mutableStateOf(false) }
+    var floatingDraftText by rememberSaveable { mutableStateOf("") }
+    var floatingOverlayHeightPx by remember { mutableStateOf(0) }
+    var lastTapFocusNormY by remember(selectedWindowId) { mutableStateOf<Float?>(null) }
+    var pendingAutoImeTapAtMs by remember(selectedWindowId) { mutableLongStateOf(0L) }
+    var pendingAutoImeTapPreKind by remember(selectedWindowId) { mutableStateOf("arrow") }
+    var pendingAutoImeTapSeq by remember(selectedWindowId) { mutableLongStateOf(0L) }
     var imeSoftKeyboardRequested by remember { mutableStateOf(false) }
     var imeRequestSeq by remember { mutableLongStateOf(0L) }
     var hardwareFocusRequestSeq by remember { mutableLongStateOf(0L) }
@@ -288,43 +308,58 @@ fun RemoteWorkspaceView(
         showLastWindowCloseSheet ||
         (showAppLauncher && selectedWindowId != 0)
     val hardwareCaptureActive = hasHardwareKeyboard && selectedWindowId != 0 && !isModalOverlayOpen
-    val isSystemImeVisible = WindowInsets.ime.getBottom(density) > 0
+    val rawImeBottomPx = WindowInsets.ime.getBottom(density)
+    val rawNavBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val isSystemImeVisible = rawImeBottomPx > 0
+    val isKeyboardUiActive = showFloatingInputBar || showAuxKeyPanel || isSystemImeVisible || imeSoftKeyboardRequested
     var sawImeVisibleForRequest by remember { mutableStateOf(false) }
     LaunchedEffect(isSystemImeVisible, imeRequestSeq) {
         if (isSystemImeVisible) {
             sawImeVisibleForRequest = true
         } else if (sawImeVisibleForRequest && imeSoftKeyboardRequested) {
-            // User dismissed system IME via system Back or keyboard's hide chevron
+            // User dismissed system IME via system Back or keyboard's hide chevron:
+            // keep any open auxiliary shortcut panel untouched, or hide the floating input bar cleanly.
             sawImeVisibleForRequest = false
             imeSoftKeyboardRequested = false
             imeComposingPreview = ""
+            if (!showAuxKeyPanel) {
+                showFloatingInputBar = false
+            }
         }
     }
     LaunchedEffect(selectedWindowId) {
         if (selectedWindowId == 0) {
+            showFloatingInputBar = false
+            showAuxKeyPanel = false
+            floatingOverlayHeightPx = 0
             imeSoftKeyboardRequested = false
             sawImeVisibleForRequest = false
             imeComposingPreview = ""
+            pendingAutoImeTapAtMs = 0L
         }
     }
 
-    val openKeyboardAndIme: () -> Unit = {
-        showKeyboardDock = true
-        sawImeVisibleForRequest = false
-        imeSoftKeyboardRequested = true
-        imeRequestSeq++
+    val openFloatingInputAndIme: () -> Unit = {
+        showFloatingInputBar = true
+        if (!(isSystemImeVisible && imeSoftKeyboardRequested)) {
+            sawImeVisibleForRequest = false
+            imeSoftKeyboardRequested = true
+            imeRequestSeq++
+        }
     }
-    val closeKeyboardAndIme: () -> Unit = {
+    val closeAllKeyboardOverlays: () -> Unit = {
         imeSoftKeyboardRequested = false
         sawImeVisibleForRequest = false
         imeComposingPreview = ""
-        showKeyboardDock = false
+        showFloatingInputBar = false
+        showAuxKeyPanel = false
+        floatingOverlayHeightPx = 0
     }
     val toggleKeyboardDockAndIme: () -> Unit = {
-        if (!showKeyboardDock) {
-            openKeyboardAndIme()
+        if (!isKeyboardUiActive) {
+            openFloatingInputAndIme()
         } else {
-            closeKeyboardAndIme()
+            closeAllKeyboardOverlays()
         }
     }
     val toggleSystemImeOnly: () -> Unit = {
@@ -332,11 +367,54 @@ fun RemoteWorkspaceView(
             imeSoftKeyboardRequested = false
             sawImeVisibleForRequest = false
             imeComposingPreview = ""
+            if (!showAuxKeyPanel) {
+                showFloatingInputBar = false
+            }
         } else {
-            showKeyboardDock = true
+            showFloatingInputBar = true
             sawImeVisibleForRequest = false
             imeSoftKeyboardRequested = true
             imeRequestSeq++
+        }
+    }
+
+    // Auto-open Floating Input Box when a single tap lands on a remote text input (I-beam cursor)
+    LaunchedEffect(cursorUpdateSeq) {
+        if (cursorUpdateSeq > 0L && pendingAutoImeTapAtMs > 0L) {
+            val elapsed = System.currentTimeMillis() - pendingAutoImeTapAtMs
+            if (!autoImeOnIBeam || hasHardwareKeyboard || selectedWindowId == 0 || isModalOverlayOpen || remotePeerOs == "android") {
+                pendingAutoImeTapAtMs = 0L
+                return@LaunchedEffect
+            }
+            when (evaluateAutoImeCursorReceipt(cursorKind, elapsed)) {
+                "OPEN" -> {
+                    pendingAutoImeTapAtMs = 0L
+                    openFloatingInputAndIme()
+                }
+                "CANCEL" -> {
+                    pendingAutoImeTapAtMs = 0L
+                }
+            }
+        }
+    }
+    LaunchedEffect(pendingAutoImeTapSeq) {
+        if (pendingAutoImeTapSeq > 0L && pendingAutoImeTapAtMs > 0L && isRemoteTextInputCursor(pendingAutoImeTapPreKind)) {
+            val baselineSeq = cursorUpdateSeq
+            val waitMs = (linkRttMs.coerceIn(15, 160) + 105).toLong()
+            delay(waitMs)
+            // Fallback for older Hosts that omit duplicate CursorUpdate("ibeam") when cursorKind didn't change
+            if (pendingAutoImeTapAtMs > 0L &&
+                cursorUpdateSeq == baselineSeq &&
+                isRemoteTextInputCursor(cursorKind) &&
+                autoImeOnIBeam &&
+                !hasHardwareKeyboard &&
+                selectedWindowId != 0 &&
+                !isModalOverlayOpen &&
+                remotePeerOs != "android"
+            ) {
+                pendingAutoImeTapAtMs = 0L
+                openFloatingInputAndIme()
+            }
         }
     }
 
@@ -416,6 +494,7 @@ fun RemoteWorkspaceView(
 
     val handleStepBack: () -> Unit = {
         when {
+            !connectionPhase.isConnected || isReconnectingInWorkspace -> viewModel.disconnect()
             showGestureGuide -> showGestureGuide = false
             showLastWindowCloseSheet -> showLastWindowCloseSheet = false
             showSessionSheet -> showSessionSheet = false
@@ -428,8 +507,11 @@ fun RemoteWorkspaceView(
                 imeSoftKeyboardRequested = false
                 sawImeVisibleForRequest = false
                 imeComposingPreview = ""
+                if (!showAuxKeyPanel) {
+                    showFloatingInputBar = false
+                }
             }
-            selectedWindowId != 0 && showKeyboardDock -> closeKeyboardAndIme()
+            selectedWindowId != 0 && (showAuxKeyPanel || showFloatingInputBar) -> closeAllKeyboardOverlays()
             selectedWindowId != 0 && activePopovers.isNotEmpty() -> {
                 viewModel.dismissActivePopoversViaEsc()
                 showGestureToast(L10n.t("ws.toast_close_ctx"))
@@ -457,12 +539,20 @@ fun RemoteWorkspaceView(
 
     BackHandler(enabled = true, onBack = handleStepBack)
 
+    val showPortraitBottomDock = selectedWindowId != 0 && dockTabStrip && !isWideWorkspaceBar
+    val bottomDockHeightPx = if (showPortraitBottomDock) with(density) { 44.dp.toPx() } else 0f
+    val imeOverRootBottomPx = (rawImeBottomPx - if (isImmersiveFullscreen) 0 else rawNavBottomPx).coerceAtLeast(0)
+    val canvasBottomOccludedPx = if (isKeyboardUiActive) {
+        (imeOverRootBottomPx + floatingOverlayHeightPx - bottomDockHeightPx).coerceAtLeast(0f)
+    } else {
+        0f
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(if (isImmersiveFullscreen) Color.Black else WsBg)
             .then(if (isImmersiveFullscreen) Modifier else Modifier.statusBarsPadding().navigationBarsPadding())
-            .imePadding()
     ) {
         // Keep RemoteVideoCanvas in the exact same Column slot across orientation/fullscreen changes
         // so TextureView & hardware MediaCodec never re-initialize on rotation!
@@ -476,7 +566,7 @@ fun RemoteWorkspaceView(
                         touchMode = touchMode,
                         isAdaptiveLayout = effectiveAdaptiveLayout,
                         canFitLayout = canFitWindowLayout,
-                        showKeyboardDock = showKeyboardDock,
+                        showKeyboardDock = isKeyboardUiActive,
                         rttText = rttPillText,
                         onStepBack = handleStepBack,
                         onOpenApps = {
@@ -524,7 +614,7 @@ fun RemoteWorkspaceView(
                 val canvasWidthDp = maxWidth.value
                 val canvasHeightDp = maxHeight.value
                 val isTabletDevice = min(canvasWidthDp, canvasHeightDp) >= 580f
-                val kbOpen = showKeyboardDock || isSystemImeVisible || imeSoftKeyboardRequested
+                val kbOpen = isKeyboardUiActive
                 LaunchedEffect(canvasWidthDp, canvasHeightDp, density.density, kbOpen) {
                     viewModel.reportCanvasViewport(
                         widthDp = canvasWidthDp,
@@ -573,7 +663,7 @@ fun RemoteWorkspaceView(
                         onTransientToast = ::showGestureToast,
                         onThreeFingerTap = {
                             toggleKeyboardDockAndIme()
-                            showGestureToast(if (showKeyboardDock) L10n.t("ws.toast_kbd_open") else L10n.t("ws.toast_kbd_close"))
+                            showGestureToast(if (isKeyboardUiActive) L10n.t("ws.toast_kbd_open") else L10n.t("ws.toast_kbd_close"))
                         },
                         onThreeFingerVerticalSwipe = {
                             if (isImmersiveFullscreen && !pinLandscapeTabBar) {
@@ -587,15 +677,29 @@ fun RemoteWorkspaceView(
                         onViewportLogicalSizeChanged = { viewportLogicalSize = it },
                         onHardwareFocusRequested = {
                             if (hardwareCaptureActive) hardwareFocusRequestSeq++
+                        },
+                        imeBottomOccludedPx = canvasBottomOccludedPx,
+                        focusTargetNormY = lastTapFocusNormY ?: cursorPos.y,
+                        onSingleLeftTap = { tappedNorm ->
+                            lastTapFocusNormY = tappedNorm.y.coerceIn(0f, 1f)
+                            if (autoImeOnIBeam && !hasHardwareKeyboard && remotePeerOs != "android") {
+                                pendingAutoImeTapAtMs = System.currentTimeMillis()
+                                pendingAutoImeTapPreKind = cursorKind
+                                pendingAutoImeTapSeq++
+                            }
+                        },
+                        onCancelPendingTap = {
+                            pendingAutoImeTapAtMs = 0L
                         }
                     )
                 }
 
-                if (selectedWindowId != 0 && (showKeyboardDock || hasHardwareKeyboard)) {
+                val useVisibleFloatingField = showFloatingInputBar && !floatingImeDirectMode && imeSoftKeyboardRequested
+                if (selectedWindowId != 0) {
                     DirectRemoteImeHost(
-                        imeRequested = imeSoftKeyboardRequested,
+                        imeRequested = imeSoftKeyboardRequested && floatingImeDirectMode,
                         imeRequestSeq = imeRequestSeq,
-                        hardwareCaptureActive = hardwareCaptureActive,
+                        hardwareCaptureActive = hardwareCaptureActive && !useVisibleFloatingField,
                         hardwareFocusRequestSeq = hardwareFocusRequestSeq,
                         isMacHost = isRemoteMacHost(remotePeerOs),
                         onCommitText = { text -> viewModel.handleDirectImeInput(text) },
@@ -622,28 +726,12 @@ fun RemoteWorkspaceView(
                 )
             }
 
-            AnimatedVisibility(
-                visible = selectedWindowId != 0 && showKeyboardDock,
-                enter = expandVertically(),
-                exit = shrinkVertically()
-            ) {
-                MacKeyboardAndImeDock(
-                    isImeActive = isSystemImeVisible || imeSoftKeyboardRequested,
-                    composingPreview = imeComposingPreview,
-                    stickyModifiers = stickyModifiers,
-                    onToggleModifier = { viewModel.toggleStickyModifier(it) },
-                    onSendKeyTap = { code, mods, isRepeat -> viewModel.sendKeyTap(code, mods, isRepeat) },
-                    onToggleIme = toggleSystemImeOnly,
-                    onCloseDock = closeKeyboardAndIme
-                )
-            }
-
-            if (selectedWindowId != 0 && dockTabStrip && !isWideWorkspaceBar) {
+            if (showPortraitBottomDock) {
                 MobileBottomInputDock(
                     touchMode = touchMode,
                     isAdaptiveLayout = effectiveAdaptiveLayout,
                     canFitLayout = canFitWindowLayout,
-                    showKeyboardDock = showKeyboardDock,
+                    showKeyboardDock = isKeyboardUiActive,
                     onToggleTouchMode = toggleTouch,
                     onToggleLayoutMode = { viewModel.toggleWindowLayoutMode() },
                     onToggleKeyboard = toggleKeyboardDockAndIme,
@@ -672,7 +760,7 @@ fun RemoteWorkspaceView(
                         touchMode = touchMode,
                         isAdaptiveLayout = effectiveAdaptiveLayout,
                         canFitLayout = canFitWindowLayout,
-                        showKeyboardDock = showKeyboardDock,
+                        showKeyboardDock = isKeyboardUiActive,
                         rttText = rttPillText,
                         showCollapseBtn = true,
                         onCollapse = {
@@ -752,7 +840,7 @@ fun RemoteWorkspaceView(
                             touchMode = touchMode,
                             isAdaptiveLayout = effectiveAdaptiveLayout,
                             canFitLayout = canFitWindowLayout,
-                            showKeyboardDock = showKeyboardDock,
+                            showKeyboardDock = isKeyboardUiActive,
                             onToggleTouchMode = toggleTouch,
                             onToggleLayoutMode = { viewModel.toggleWindowLayoutMode() },
                             onToggleKeyboard = {
@@ -850,6 +938,122 @@ fun RemoteWorkspaceView(
                     }
                 }
             }
+        }
+
+        // Floating Input Box & Decoupled Virtual Shortcut Overlay (hovers above system IME without squashing video)
+        val showFloatingSection = selectedWindowId != 0 && (showFloatingInputBar || showAuxKeyPanel)
+        val extraBottomClearance = if (!isSystemImeVisible && !imeSoftKeyboardRequested && showPortraitBottomDock) 48.dp else 6.dp
+        AnimatedVisibility(
+            visible = showFloatingSection,
+            enter = slideInVertically { it / 2 } + fadeIn(tween(140)),
+            exit = slideOutVertically { it / 2 } + fadeOut(tween(120)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .then(if (isImmersiveFullscreen) Modifier.navigationBarsPadding() else Modifier)
+                .imePadding()
+                .onSizeChanged { sz ->
+                    floatingOverlayHeightPx = if (showFloatingSection) sz.height else 0
+                }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .padding(start = 8.dp, end = 8.dp, bottom = extraBottomClearance),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                AnimatedVisibility(
+                    visible = showAuxKeyPanel,
+                    enter = expandVertically() + fadeIn(tween(120)),
+                    exit = shrinkVertically() + fadeOut(tween(100))
+                ) {
+                    Surface(
+                        color = Color(0xF0141419),
+                        shape = RoundedCornerShape(13.dp),
+                        border = BorderStroke(0.75.dp, WsPopoverBorder),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        MacKeyboardAndImeDock(
+                            isImeActive = isSystemImeVisible || imeSoftKeyboardRequested,
+                            composingPreview = imeComposingPreview,
+                            stickyModifiers = stickyModifiers,
+                            onToggleModifier = { viewModel.toggleStickyModifier(it) },
+                            onSendKeyTap = { code, mods, isRepeat -> viewModel.sendKeyTap(code, mods, isRepeat) },
+                            onToggleIme = toggleSystemImeOnly,
+                            onCloseDock = { showAuxKeyPanel = false }
+                        )
+                    }
+                }
+
+                if (showFloatingInputBar) {
+                    FloatingRemoteInputCapsule(
+                        draftText = floatingDraftText,
+                        onDraftTextChanged = { floatingDraftText = it },
+                        isDirectMode = floatingImeDirectMode,
+                        isImeRequested = imeSoftKeyboardRequested && !floatingImeDirectMode,
+                        imeRequestSeq = imeRequestSeq,
+                        composingPreview = imeComposingPreview,
+                        showAuxKeyPanel = showAuxKeyPanel,
+                        onRequestDirectIme = {
+                            sawImeVisibleForRequest = false
+                            imeSoftKeyboardRequested = true
+                            imeRequestSeq++
+                        },
+                        onToggleDirectMode = {
+                            if (!floatingImeDirectMode && floatingDraftText.isNotEmpty()) {
+                                viewModel.handleDirectImeInput(floatingDraftText)
+                                floatingDraftText = ""
+                            }
+                            viewModel.toggleFloatingImeDirectMode()
+                            showFloatingInputBar = true
+                            sawImeVisibleForRequest = false
+                            imeSoftKeyboardRequested = true
+                            imeRequestSeq++
+                        },
+                        onSubmitDraft = { textToSend ->
+                            if (textToSend.isNotEmpty()) {
+                                viewModel.handleDirectImeInput(textToSend)
+                            }
+                            floatingDraftText = ""
+                        },
+                        onSendBackspace = { isRepeat ->
+                            viewModel.sendKeyTap(MacKeyCodes.DELETE, null, isRepeat)
+                        },
+                        onSendReturn = {
+                            viewModel.sendKeyTap(MacKeyCodes.RETURN, null, false)
+                        },
+                        onToggleAuxPanel = {
+                            showAuxKeyPanel = !showAuxKeyPanel
+                        },
+                        onCloseBar = {
+                            imeSoftKeyboardRequested = false
+                            sawImeVisibleForRequest = false
+                            imeComposingPreview = ""
+                            showFloatingInputBar = false
+                        }
+                    )
+                }
+            }
+        }
+
+        // Auto-Reconnect Loading Overlay (keeps user in remote workspace instead of jumping home)
+        AnimatedVisibility(
+            visible = !connectionPhase.isConnected || isReconnectingInWorkspace,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            RemoteReconnectLoadingOverlay(
+                hostTitle = reconnectingHostTitle,
+                statusMessage = statusMessage,
+                errorText = reconnectErrorText,
+                isAuthRejected = reconnectAuthRejected,
+                startedAtElapsedMs = connectingStartedElapsedMs,
+                onRetryNow = { viewModel.retryReconnectNow() },
+                onBackHome = { viewModel.disconnect() }
+            )
         }
     }
 
@@ -999,6 +1203,7 @@ fun RemoteWorkspaceView(
             videoFitMode = videoFitMode,
             zoom = zoom,
             pinLandscapeTabBar = pinLandscapeTabBar,
+            autoImeOnIBeam = autoImeOnIBeam,
             showDebugHud = showDebugHud,
             remoteAudioEnabled = remoteAudioEnabled,
             muteHostAudio = muteHostAudio,
@@ -1045,6 +1250,7 @@ fun RemoteWorkspaceView(
             onZoomIn = { zoom = (zoom + 0.5f).coerceIn(MIN_ZOOM, MAX_ZOOM) },
             onToggleRemoteAudio = { viewModel.toggleRemoteAudio() },
             onToggleMuteHostAudio = { viewModel.toggleMuteHostAudio() },
+            onToggleAutoImeOnIBeam = { viewModel.toggleAutoImeOnIBeam() },
             onTogglePinLandscape = { viewModel.togglePinLandscapeTabBar() },
             onToggleManualFullscreen = { viewModel.toggleManualFullscreen() },
             onToggleDebugHud = { viewModel.toggleDebugHud() },
@@ -1744,6 +1950,7 @@ private fun SessionControlSheet(
     videoFitMode: VideoFitMode,
     zoom: Float,
     pinLandscapeTabBar: Boolean,
+    autoImeOnIBeam: Boolean,
     showDebugHud: Boolean,
     remoteAudioEnabled: Boolean,
     muteHostAudio: Boolean,
@@ -1767,6 +1974,7 @@ private fun SessionControlSheet(
     onZoomIn: () -> Unit,
     onToggleRemoteAudio: () -> Unit,
     onToggleMuteHostAudio: () -> Unit,
+    onToggleAutoImeOnIBeam: () -> Unit,
     onTogglePinLandscape: () -> Unit,
     onToggleManualFullscreen: () -> Unit,
     onToggleDebugHud: () -> Unit,
@@ -2250,6 +2458,10 @@ private fun SessionControlSheet(
                     SheetSwitchRow(tr("ws.toggle_audio"), remoteAudioEnabled, onToggleRemoteAudio)
                     HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
                     SheetSwitchRow(tr("ws.toggle_mute_host"), muteHostAudio, onToggleMuteHostAudio, enabled = remoteAudioEnabled)
+                    if (!isRemoteAndroidHost) {
+                        HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
+                        SheetSwitchRow(tr("ws.toggle_auto_ime"), autoImeOnIBeam, onToggleAutoImeOnIBeam)
+                    }
                     HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
                     SheetSwitchRow(tr("ws.toggle_pin_bar"), pinLandscapeTabBar, onTogglePinLandscape)
                     HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
@@ -3134,11 +3346,17 @@ private fun RemoteVideoCanvas(
     onThreeFingerTap: () -> Unit,
     onThreeFingerVerticalSwipe: (Boolean) -> Unit,
     onViewportLogicalSizeChanged: (Size) -> Unit,
-    onHardwareFocusRequested: () -> Unit = {}
+    onHardwareFocusRequested: () -> Unit = {},
+    imeBottomOccludedPx: Float = 0f,
+    focusTargetNormY: Float? = null,
+    onSingleLeftTap: (Offset) -> Unit = {},
+    onCancelPendingTap: () -> Unit = {}
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val onHardwareFocusRequestedLatest by rememberUpdatedState(onHardwareFocusRequested)
+    val onSingleLeftTapLatest by rememberUpdatedState(onSingleLeftTap)
+    val onCancelPendingTapLatest by rememberUpdatedState(onCancelPendingTap)
     val hoverPointerIcon = remember(cursorKind) { PointerIcon(resolveRemotePointerIconType(cursorKind)) }
     var gestureVisual by remember(activeWindowId) { mutableStateOf(GestureVisualState()) }
 
@@ -3186,6 +3404,23 @@ private fun RemoteVideoCanvas(
             1f
         }
         val effectiveScale = zoom * fillBaseScale
+        val imeClearancePx = with(density) { 26.dp.toPx() }
+        val targetImeLiftPx = computeImeCanvasLiftPx(
+            containerHeightPx = containerH,
+            videoTopPx = baseRect.top,
+            videoHeightPx = baseRect.height,
+            effectiveScale = effectiveScale,
+            userPanY = pan.y,
+            focusNormY = focusTargetNormY,
+            bottomOccludedPx = imeBottomOccludedPx,
+            clearancePx = imeClearancePx
+        )
+        val animatedImeLiftPx by animateFloatAsState(
+            targetValue = targetImeLiftPx,
+            animationSpec = tween(durationMillis = 170),
+            label = "imeCanvasLift"
+        )
+        val effectivePan = Offset(pan.x, pan.y - animatedImeLiftPx)
 
         val (parentW, parentH) = viewModel.currentLogicalSize()
         val safeParentW = parentW.coerceAtLeast(1f)
@@ -3220,6 +3455,7 @@ private fun RemoteVideoCanvas(
 
         val currentZoom by rememberUpdatedState(zoom)
         val currentPan by rememberUpdatedState(pan)
+        val currentEffectivePan by rememberUpdatedState(effectivePan)
         val currentBaseRect by rememberUpdatedState(baseRect)
         val currentFillScale by rememberUpdatedState(fillBaseScale)
         val currentContainerSize by rememberUpdatedState(Size(containerW, containerH))
@@ -3244,8 +3480,8 @@ private fun RemoteVideoCanvas(
             val eff = currentZoom * currentFillScale
             val cx = rect.center.x
             val cy = rect.center.y
-            val ux = (pt.x - cx - currentPan.x) / eff + cx
-            val uy = (pt.y - cy - currentPan.y) / eff + cy
+            val ux = (pt.x - cx - currentEffectivePan.x) / eff + cx
+            val uy = (pt.y - cy - currentEffectivePan.y) / eff + cy
             val rawNx = (ux - rect.left) / rect.width.coerceAtLeast(1f)
             val rawNy = (uy - rect.top) / rect.height.coerceAtLeast(1f)
             return if (currentPlacedPopovers.isNotEmpty()) {
@@ -3437,8 +3673,8 @@ private fun RemoteVideoCanvas(
                 .graphicsLayer {
                     scaleX = effectiveScale
                     scaleY = effectiveScale
-                    translationX = pan.x
-                    translationY = pan.y
+                    translationX = effectivePan.x
+                    translationY = effectivePan.y
                 }
         ) {
             AndroidView(
@@ -3673,6 +3909,9 @@ private fun RemoteVideoCanvas(
                                         val targetPos = mouseChange?.position ?: lastMouseDownPos
                                         val n = screenToNormalized(targetPos)
                                         dispatchMouseEvent(n, MOUSE_UP, btn ?: BUTTON_LEFT, mouseClickCount)
+                                        if ((btn ?: BUTTON_LEFT) == BUTTON_LEFT && mouseClickCount == 1) {
+                                            onSingleLeftTapLatest(n)
+                                        }
                                         activeMouseButton = null
                                     }
 
@@ -3709,8 +3948,14 @@ private fun RemoteVideoCanvas(
                             dispatchMouseEvent(n, MOUSE_MOVE, BUTTON_LEFT, 0)
                             dispatchMouseEvent(n, MOUSE_DOWN, BUTTON_LEFT, clicks)
                             dispatchMouseEvent(n, MOUSE_UP, BUTTON_LEFT, clicks)
+                            if (clicks == 1) {
+                                onSingleLeftTapLatest(n)
+                            } else {
+                                onCancelPendingTapLatest()
+                            }
                         },
                         onRightClick = { n ->
+                            onCancelPendingTapLatest()
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             dispatchMouseEvent(n, MOUSE_MOVE, BUTTON_RIGHT, 0)
                             dispatchMouseEvent(n, MOUSE_DOWN, BUTTON_RIGHT, 1)
@@ -3718,12 +3963,16 @@ private fun RemoteVideoCanvas(
                             onTransientToastLatest(L10n.t("ws.toast_right_click"))
                         },
                         onDragStart = { n ->
+                            onCancelPendingTapLatest()
                             dispatchMouseEvent(n, MOUSE_MOVE, BUTTON_LEFT, 0)
                             dispatchMouseEvent(n, MOUSE_DOWN, BUTTON_LEFT, 1)
                         },
                         onDragMove = { n -> dispatchMouseEvent(n, MOUSE_DRAG, BUTTON_LEFT, 1) },
                         onDragEnd = { n -> dispatchMouseEvent(n, MOUSE_UP, BUTTON_LEFT, 1) },
-                        onScroll = { n, dx, dy, sPhase, mPhase -> dispatchScrollEvent(n, dx, dy, sPhase, mPhase) },
+                        onScroll = { n, dx, dy, sPhase, mPhase ->
+                            onCancelPendingTapLatest()
+                            dispatchScrollEvent(n, dx, dy, sPhase, mPhase)
+                        },
                         onThreeFingerTap = { onThreeFingerTapLatest() },
                         onThreeFingerVerticalSwipe = { onThreeFingerSwipeLatest(it) },
                         onVisualStateChange = { gestureVisual = it }
@@ -3749,7 +3998,7 @@ private fun RemoteVideoCanvas(
                 cursorKind = cursorKind,
                 videoRect = baseRect,
                 effectiveScale = effectiveScale,
-                pan = pan,
+                pan = effectivePan,
                 isDragging = gestureVisual.isDragging,
                 isLongPressArmed = gestureVisual.isLongPressArmed
             )
@@ -4402,6 +4651,449 @@ private const val IME_SENTINEL = "\u200B\u200B\u200B\u200B"
  * - Pressing Backspace (⌫) even with no pending text deletes characters directly on the remote Mac
  *   by maintaining a 4-char zero-width-space sentinel buffer below any active IME composition.
  */
+@Composable
+private fun FloatingRemoteInputCapsule(
+    draftText: String,
+    onDraftTextChanged: (String) -> Unit,
+    isDirectMode: Boolean,
+    isImeRequested: Boolean,
+    imeRequestSeq: Long,
+    composingPreview: String,
+    showAuxKeyPanel: Boolean,
+    onRequestDirectIme: () -> Unit,
+    onToggleDirectMode: () -> Unit,
+    onSubmitDraft: (String) -> Unit,
+    onSendBackspace: (isRepeat: Boolean) -> Unit,
+    onSendReturn: () -> Unit,
+    onToggleAuxPanel: () -> Unit,
+    onCloseBar: () -> Unit
+) {
+    val currentOnDraftChanged by rememberUpdatedState(onDraftTextChanged)
+    val currentOnSubmitDraft by rememberUpdatedState(onSubmitDraft)
+    val currentOnBackspace by rememberUpdatedState(onSendBackspace)
+    val currentOnReturn by rememberUpdatedState(onSendReturn)
+    var bufferEditTextRef by remember { mutableStateOf<FloatingBufferEditText?>(null) }
+
+    DisposableEffect(isDirectMode) {
+        onDispose {
+            bufferEditTextRef?.let { et ->
+                if (et.hasFocus()) {
+                    et.clearFocus()
+                }
+            }
+        }
+    }
+
+    Surface(
+        color = Color(0xF215151B),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.75.dp, WsPopoverBorder),
+        shadowElevation = 12.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 7.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            // Mode switch chip: Visible Floating Box <-> Live Direct Stream
+            Surface(
+                onClick = onToggleDirectMode,
+                color = if (isDirectMode) WsActiveTabBg else WsElevatedBg,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.5.dp, if (isDirectMode) WsOnline.copy(alpha = 0.6f) else WsBorder),
+                modifier = Modifier.height(33.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        Modifier
+                            .size(5.5.dp)
+                            .clip(CircleShape)
+                            .background(if (isDirectMode) WsOnline else WsTextPrimary)
+                    )
+                    Text(
+                        text = if (isDirectMode) tr("kbd.mode_direct") else tr("kbd.mode_box"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isDirectMode) WsOnline else WsTextPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // Center field: Native editable floating input box OR direct live stream bar
+            if (!isDirectMode) {
+                val placeholderText = tr("kbd.float_placeholder")
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0xFF0E0E12))
+                        .border(0.5.dp, WsBorder, RoundedCornerShape(9.dp))
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth(),
+                        factory = { ctx ->
+                            FloatingBufferEditText(ctx).apply {
+                                hint = placeholderText
+                                syncExternalText(draftText)
+                                onDraftTextChangedCallback = { currentOnDraftChanged(it) }
+                                onSubmitDraftCallback = { currentOnSubmitDraft(it) }
+                                onEmptyBackspaceCallback = { rep -> currentOnBackspace(rep) }
+                                onEmptyReturnCallback = { currentOnReturn() }
+                                bufferEditTextRef = this
+                            }
+                        },
+                        update = { et ->
+                            et.hint = placeholderText
+                            et.onDraftTextChangedCallback = { currentOnDraftChanged(it) }
+                            et.onSubmitDraftCallback = { currentOnSubmitDraft(it) }
+                            et.onEmptyBackspaceCallback = { rep -> currentOnBackspace(rep) }
+                            et.onEmptyReturnCallback = { currentOnReturn() }
+                            et.syncExternalText(draftText)
+
+                            if (isImeRequested) {
+                                if (et.lastRequestedSeq != imeRequestSeq || !et.hasFocus()) {
+                                    et.lastRequestedSeq = imeRequestSeq
+                                    et.wasImeRequested = true
+                                    et.post {
+                                        if (!et.hasFocus()) {
+                                            et.requestFocus()
+                                        }
+                                        val imm = et.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                        imm?.showSoftInput(et, 0)
+                                    }
+                                }
+                            } else if (et.wasImeRequested) {
+                                et.wasImeRequested = false
+                                et.post {
+                                    val imm = et.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                    imm?.hideSoftInputFromWindow(et.windowToken, 0)
+                                    et.clearFocus()
+                                }
+                            }
+                        }
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(33.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0xFF0E0E12))
+                        .border(0.5.dp, WsBorder, RoundedCornerShape(9.dp))
+                        .clickable(onClick = onRequestDirectIme)
+                        .padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (composingPreview.isNotBlank()) {
+                            tr("kbd.composing", composingPreview)
+                        } else {
+                            tr("kbd.float_direct_hint")
+                        },
+                        fontSize = 12.sp,
+                        color = if (composingPreview.isNotBlank()) WsOnline else WsTextMuted,
+                        fontFamily = if (composingPreview.isNotBlank()) FontFamily.Monospace else FontFamily.Default,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Right quick action cluster
+            if (!isDirectMode && draftText.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(WsElevatedBg)
+                        .clickable {
+                            bufferEditTextRef?.clearAllTextInPlace()
+                            onDraftTextChanged("")
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = tr("a11y.clear"),
+                        tint = WsTextMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+                Surface(
+                    onClick = {
+                        val finalDraft = bufferEditTextRef?.commitAndTakeAllText() ?: draftText
+                        onSubmitDraft(finalDraft)
+                    },
+                    color = WsTextPrimary,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(33.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = tr("kbd.send_btn"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = WsBg,
+                            maxLines = 1
+                        )
+                    }
+                }
+            } else {
+                SimKeyCap(
+                    label = "⌫",
+                    repeatable = true,
+                    height = 33.dp,
+                    modifier = Modifier.width(34.dp),
+                    onTrigger = { rep -> onSendBackspace(rep) }
+                )
+                SimKeyCap(
+                    label = "⏎",
+                    emphasized = true,
+                    height = 33.dp,
+                    modifier = Modifier.width(34.dp),
+                    onTrigger = { onSendReturn() }
+                )
+            }
+
+            // Secondary virtual shortcut panel toggle (decoupled from IME focus!)
+            Surface(
+                onClick = onToggleAuxPanel,
+                color = if (showAuxKeyPanel) WsTextPrimary else WsElevatedBg,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.5.dp, if (showAuxKeyPanel) WsTextPrimary else WsBorder),
+                modifier = Modifier.height(33.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Keyboard,
+                        contentDescription = tr("kbd.a11y_toggle_aux"),
+                        tint = if (showAuxKeyPanel) WsBg else WsTextPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Icon(
+                        imageVector = if (showAuxKeyPanel) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = null,
+                        tint = if (showAuxKeyPanel) WsBg else WsTextMuted,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
+
+            // Close floating input bar & hide soft keyboard
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .clickable(onClick = onCloseBar),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardHide,
+                    contentDescription = tr("kbd.a11y_hide_ime"),
+                    tint = WsTextMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Visible native Android EditText inside [FloatingRemoteInputCapsule] supporting full multi-word composition,
+ * voice dictation sentence revision, selection editing, and direct empty-field Backspace / Return pass-through.
+ */
+private class FloatingBufferEditText(context: Context) : EditText(context) {
+    var onDraftTextChangedCallback: ((String) -> Unit)? = null
+    var onSubmitDraftCallback: ((String) -> Unit)? = null
+    var onEmptyBackspaceCallback: ((Boolean) -> Unit)? = null
+    var onEmptyReturnCallback: (() -> Unit)? = null
+
+    var lastRequestedSeq: Long = -1L
+    var wasImeRequested: Boolean = false
+    private var suppressWatcher: Boolean = false
+
+    init {
+        background = null
+        setPadding(0, 0, 0, 0)
+        textSize = 14f
+        setTextColor(android.graphics.Color.parseColor("#F4F4F6"))
+        setHintTextColor(android.graphics.Color.parseColor("#7E7E8A"))
+        isFocusable = true
+        isFocusableInTouchMode = true
+        isSingleLine = false
+        maxLines = 3
+        inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_SEND
+
+        setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND ||
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_GO ||
+                actionId == EditorInfo.IME_ACTION_UNSPECIFIED
+            ) {
+                handleSendOrEmptyReturn()
+                true
+            } else {
+                false
+            }
+        }
+
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressWatcher) return
+                onDraftTextChangedCallback?.invoke(s?.toString().orEmpty())
+            }
+        })
+    }
+
+    private fun isComposingNow(): Boolean {
+        val s = text ?: return false
+        val cs = BaseInputConnection.getComposingSpanStart(s)
+        val ce = BaseInputConnection.getComposingSpanEnd(s)
+        return cs >= 0 && ce > cs
+    }
+
+    fun syncExternalText(externalText: String) {
+        val cur = text?.toString().orEmpty()
+        if (cur == externalText || isComposingNow()) return
+        suppressWatcher = true
+        try {
+            val editable = text
+            if (editable != null) {
+                editable.replace(0, editable.length, externalText)
+            } else {
+                setText(externalText)
+            }
+            setSelection((text?.length ?: 0).coerceAtLeast(0))
+        } finally {
+            suppressWatcher = false
+        }
+    }
+
+    fun clearAllTextInPlace() {
+        suppressWatcher = true
+        try {
+            val editable = text
+            if (editable != null) {
+                BaseInputConnection.removeComposingSpans(editable)
+                if (editable.isNotEmpty()) {
+                    editable.clear()
+                }
+            }
+        } finally {
+            suppressWatcher = false
+        }
+    }
+
+    fun commitAndTakeAllText(): String {
+        val editable = text ?: return ""
+        suppressWatcher = true
+        return try {
+            BaseInputConnection.removeComposingSpans(editable)
+            val snapshot = editable.toString()
+            if (editable.isNotEmpty()) {
+                editable.clear()
+            }
+            snapshot
+        } finally {
+            suppressWatcher = false
+        }
+    }
+
+    private fun handleSendOrEmptyReturn() {
+        val snapshot = commitAndTakeAllText()
+        onDraftTextChangedCallback?.invoke("")
+        if (snapshot.isNotEmpty()) {
+            onSubmitDraftCallback?.invoke(snapshot)
+        } else {
+            onEmptyReturnCallback?.invoke()
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!isComposingNow() && event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
+                    onEmptyBackspaceCallback?.invoke(event.repeatCount > 0)
+                    return true
+                }
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (!event.isShiftPressed) {
+                    handleSendOrEmptyReturn()
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        // Clear IME_FLAG_NO_ENTER_ACTION added by multi-line TextView so soft keyboard shows Send/Return action!
+        outAttrs.imeOptions = (outAttrs.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION.inv()) or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_ACTION_SEND
+        return object : InputConnectionWrapper(base, true) {
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (!isComposingNow() && text.isNullOrEmpty() && beforeLength > 0 && afterLength == 0) {
+                    onEmptyBackspaceCallback?.invoke(false)
+                    return true
+                }
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (!isComposingNow() && text.isNullOrEmpty() && beforeLength > 0 && afterLength == 0) {
+                    onEmptyBackspaceCallback?.invoke(false)
+                    return true
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (!isComposingNow()) {
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
+                            if (event.action == KeyEvent.ACTION_DOWN) {
+                                onEmptyBackspaceCallback?.invoke(event.repeatCount > 0)
+                            }
+                            return true
+                        }
+                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (!event.isShiftPressed) {
+                            if (event.action == KeyEvent.ACTION_DOWN) {
+                                handleSendOrEmptyReturn()
+                            }
+                            return true
+                        }
+                    }
+                }
+                return super.sendKeyEvent(event)
+            }
+        }
+    }
+}
+
 @Composable
 private fun DirectRemoteImeHost(
     imeRequested: Boolean,
@@ -5594,4 +6286,123 @@ private fun GestureGuideDialog(onDismiss: () -> Unit) {
             }
         }
     )
+}
+
+@Composable
+private fun RemoteReconnectLoadingOverlay(
+    hostTitle: String,
+    statusMessage: String,
+    errorText: String?,
+    isAuthRejected: Boolean,
+    startedAtElapsedMs: Long,
+    onRetryNow: () -> Unit,
+    onBackHome: () -> Unit
+) {
+    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(startedAtElapsedMs) {
+        while (true) {
+            nowElapsedMs = SystemClock.elapsedRealtime()
+            delay(1000L)
+        }
+    }
+    val elapsedSec = if (startedAtElapsedMs > 0L) {
+        ((nowElapsedMs - startedAtElapsedMs) / 1000L).coerceAtLeast(0L).toInt()
+    } else {
+        0
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xA6000000))
+            .clickable(enabled = true, onClick = {}),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = Color(0xF51A1A20),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(0.75.dp, WsPopoverBorder),
+            shadowElevation = 16.dp,
+            modifier = Modifier
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 340.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = if (isAuthRejected) Color(0xFFFF9F0A) else WsTextPrimary,
+                    strokeWidth = 2.6.dp,
+                    modifier = Modifier.size(30.dp)
+                )
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = tr("reconnect.title", hostTitle),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = WsTextPrimary,
+                        textAlign = TextAlign.Center
+                    )
+
+                    val detail = when {
+                        !errorText.isNullOrBlank() -> errorText
+                        elapsedSec > 0 -> tr("reconnect.elapsed", elapsedSec)
+                        else -> statusMessage
+                    }
+                    if (detail.isNotBlank()) {
+                        Text(
+                            text = detail,
+                            fontSize = 12.5.sp,
+                            color = if (isAuthRejected) Color(0xFFFF9F0A) else WsTextMuted,
+                            textAlign = TextAlign.Center,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isAuthRejected || !errorText.isNullOrBlank() || elapsedSec >= 6) {
+                        Surface(
+                            onClick = onRetryNow,
+                            color = WsTextPrimary,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = tr("reconnect.retry_now"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.Black,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = onBackHome,
+                        color = WsCardBg,
+                        shape = CircleShape,
+                        border = BorderStroke(0.75.dp, WsBorder)
+                    ) {
+                        Text(
+                            text = tr("reconnect.back_home"),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = WsTextMuted,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

@@ -16,6 +16,8 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
     let resetToken: Int
     let zoomCommandScale: CGFloat
     let zoomCommandToken: Int
+    var imeBottomOccludedPt: CGFloat = 0
+    var focusTargetNormY: CGFloat? = nil
 
     let onZoomChanged: (CGFloat) -> Void
     let onCursorPosChanged: (CGPoint) -> Void
@@ -26,6 +28,8 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
     let onGestureBadgeChanged: (String?) -> Void
     let onToggleKeyboard: () -> Void
     let onToggleToolbar: () -> Void
+    var onSingleLeftTap: ((CGPoint) -> Void)? = nil
+    var onCancelPendingTap: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> RemoteCanvasContainerView {
         let view = RemoteCanvasContainerView(renderer: renderer)
@@ -43,7 +47,9 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
             popoverRenderers: popoverRenderers,
             resetToken: resetToken,
             zoomCommandScale: zoomCommandScale,
-            zoomCommandToken: zoomCommandToken
+            zoomCommandToken: zoomCommandToken,
+            imeBottomOccludedPt: imeBottomOccludedPt,
+            focusTargetNormY: focusTargetNormY
         )
         return view
     }
@@ -63,7 +69,9 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
             popoverRenderers: popoverRenderers,
             resetToken: resetToken,
             zoomCommandScale: zoomCommandScale,
-            zoomCommandToken: zoomCommandToken
+            zoomCommandToken: zoomCommandToken,
+            imeBottomOccludedPt: imeBottomOccludedPt,
+            focusTargetNormY: focusTargetNormY
         )
     }
 
@@ -90,6 +98,8 @@ struct MobileRemoteCanvasView: UIViewRepresentable {
         view.onGestureBadgeChanged = onGestureBadgeChanged
         view.onToggleKeyboard = onToggleKeyboard
         view.onToggleToolbar = onToggleToolbar
+        view.onSingleLeftTap = onSingleLeftTap
+        view.onCancelPendingTap = onCancelPendingTap
     }
 }
 
@@ -413,6 +423,11 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
     var onGestureBadgeChanged: ((String?) -> Void)?
     var onToggleKeyboard: (() -> Void)?
     var onToggleToolbar: (() -> Void)?
+    var onSingleLeftTap: ((CGPoint) -> Void)?
+    var onCancelPendingTap: (( ) -> Void)?
+    private var imeBottomOccludedPt: CGFloat = 0
+    private var focusTargetNormY: CGFloat? = nil
+    private var keyboardLiftOffset: CGFloat = 0
 
     private static let minZoom: CGFloat = 1.0
     private static let maxZoom: CGFloat = 5.0
@@ -594,12 +609,18 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
         popoverRenderers: [UInt32: IOSVideoDisplayRenderer],
         resetToken: Int,
         zoomCommandScale: CGFloat,
-        zoomCommandToken: Int
+        zoomCommandToken: Int,
+        imeBottomOccludedPt: CGFloat,
+        focusTargetNormY: CGFloat?
     ) {
         let validAspect = aspectRatio.isFinite && aspectRatio > 0.1 ? aspectRatio : (16.0 / 10.0)
         let aspectChanged = abs(self.aspectRatio - validAspect) > 0.005
         let fitModeChanged = (self.videoFitMode != videoFitMode)
         let immersiveChanged = (self.isImmersive != isImmersive)
+        let liftInputsChanged = abs(self.imeBottomOccludedPt - imeBottomOccludedPt) > 0.5
+            || self.focusTargetNormY != focusTargetNormY
+        self.imeBottomOccludedPt = imeBottomOccludedPt
+        self.focusTargetNormY = focusTargetNormY
 
         let modeChanged = (self.touchMode != touchMode)
         self.aspectRatio = validAspect
@@ -663,6 +684,9 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
         if aspectChanged || fitModeChanged || immersiveChanged {
             setNeedsLayout()
         } else {
+            if liftInputsChanged {
+                recomputeKeyboardLift(animated: true)
+            }
             syncPopovers()
             layoutCursorOverlay()
         }
@@ -684,6 +708,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
         }
         syncPopovers()
         clampPanOffset()
+        recomputeKeyboardLift(animated: false)
         applyVideoTransform()
         layoutCursorOverlay()
     }
@@ -806,8 +831,36 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
         panOffset.y = min(max(panOffset.y, -maxY), maxY)
     }
 
+    private func computeTargetKeyboardLift() -> CGFloat {
+        guard let targetNormY = focusTargetNormY,
+              imeBottomOccludedPt > 1,
+              bounds.height > 1,
+              videoHostView.bounds.height > 1 else {
+            return 0
+        }
+        let clampedY = min(max(targetNormY, 0), 1)
+        let videoH = videoHostView.bounds.height
+        let unshiftedScreenY = videoHostView.center.y + panOffset.y + (clampedY - 0.5) * videoH * zoomScale
+        let safeBottomY = max(bounds.height * 0.20, bounds.height - imeBottomOccludedPt - 26.0)
+        guard unshiftedScreenY > safeBottomY else { return 0 }
+        return min(max(unshiftedScreenY - safeBottomY, 0), bounds.height * 0.68)
+    }
+
+    private func recomputeKeyboardLift(animated: Bool) {
+        let nextLift = computeTargetKeyboardLift()
+        guard abs(nextLift - keyboardLiftOffset) > 0.5 else { return }
+        keyboardLiftOffset = nextLift
+        if animated && window != nil {
+            UIView.animate(withDuration: 0.17, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                self.applyVideoTransform()
+            }
+        } else {
+            applyVideoTransform()
+        }
+    }
+
     private func applyVideoTransform() {
-        videoHostView.transform = CGAffineTransform(translationX: panOffset.x, y: panOffset.y)
+        videoHostView.transform = CGAffineTransform(translationX: panOffset.x, y: panOffset.y - keyboardLiftOffset)
             .scaledBy(x: zoomScale, y: zoomScale)
         layoutCursorOverlay()
     }
@@ -1125,16 +1178,23 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
         dispatchMouse(nx: target.x, ny: target.y, type: 0, button: 0, clickCount: 0)
         dispatchMouse(nx: target.x, ny: target.y, type: 1, button: 0, clickCount: clickCount)
         dispatchMouse(nx: target.x, ny: target.y, type: 2, button: 0, clickCount: clickCount)
+        if clickCount == 1 {
+            onSingleLeftTap?(target)
+        } else {
+            onCancelPendingTap?()
+        }
     }
 
     @objc private func handleTwoFingerTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended else { return }
+        onCancelPendingTap?()
         let target: CGPoint = (touchMode == .trackpad) ? cursorPos : normalizedPoint(from: gesture)
         emitRightClick(at: target, haptic: true)
     }
 
     @objc private func handleHoldTapSecondaryClick(_ gesture: HoldTapSecondaryClickRecognizer) {
         guard gesture.state == .recognized else { return }
+        onCancelPendingTap?()
         suppressLongPressRightClick = true
         if longPressRecognizer.state == .began || longPressRecognizer.state == .changed {
             longPressRecognizer.isEnabled = false
@@ -1149,6 +1209,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
         switch gesture.state {
         case .began:
+            onCancelPendingTap?()
             stopMomentum(emitEndEvent: true)
             touchBrakedMomentum = false
             suppressLongPressRightClick = false
@@ -1209,6 +1270,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleOneFingerPan(_ gesture: UIPanGestureRecognizer) {
         switch gesture.state {
         case .began:
+            onCancelPendingTap?()
             let wasBrakingMomentum = touchBrakedMomentum
             touchBrakedMomentum = false
             stopMomentum(emitEndEvent: false)
@@ -1390,6 +1452,7 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began:
+            onCancelPendingTap?()
             pinchStartScale = zoomScale
             pinchLastCentroid = gesture.location(in: self)
             isActivelyPinching = false

@@ -3,7 +3,7 @@
 export const DICT = {
   "zh-CN": {
     title: "OpenUU Web — 浏览器直连远控与独立窗口",
-    expBadge: "v0.13.0",
+    expBadge: "v0.13.1-exp.1",
     installPwa: "安装为桌面应用（无地址栏独立窗）",
     installedPwa: "桌面应用模式已启用",
     backHome: "返回官网",
@@ -107,10 +107,14 @@ export const DICT = {
     mobileCloseBar: "收起键盘",
     mobileKeyBackspace: "退格",
     mobileKeyEnter: "回车",
+    reconnectTitle: "正在自动重连至 {host}…",
+    reconnectSuspended: "切后台/息屏已满 5 分钟自动暂挂，返回后正在自动重连…",
+    reconnectRetryNow: "立即重连",
+    reconnectBackHome: "断开并返回首页",
   },
   en: {
     title: "OpenUU Web — Browser P2P Remote Desktop & Pop-Out Windows",
-    expBadge: "v0.13.0",
+    expBadge: "v0.13.1-exp.1",
     installPwa: "Install Desktop App (Clean Pop-Out Windows)",
     installedPwa: "Desktop App Mode Active",
     backHome: "Website",
@@ -214,6 +218,10 @@ export const DICT = {
     mobileCloseBar: "Hide keyboard",
     mobileKeyBackspace: "Backspace",
     mobileKeyEnter: "Enter",
+    reconnectTitle: "Reconnecting to {host}…",
+    reconnectSuspended: "Paused after 5 min in background, reconnecting…",
+    reconnectRetryNow: "Reconnect Now",
+    reconnectBackHome: "Disconnect & Return Home",
   },
 };
 

@@ -6,8 +6,8 @@
 // - Always-on-top Document Picture-in-Picture (Chrome/Edge 116+)
 // - Native CJK IME input, cross-OS shortcut translation, clipboard sync, drag-drop file transfer
 
-import { detectLang, setLang, t } from "./i18n.js?v=0.13.0";
-import { RemoteToolsController } from "./tools.js?v=0.13.0";
+import { detectLang, setLang, t } from "./i18n.js?v=0.13.1-exp.1";
+import { RemoteToolsController } from "./tools.js?v=0.13.1-exp.1";
 import {
   CODE_TO_MAC_KEYCODE,
   buildModifierMask,
@@ -15,23 +15,23 @@ import {
   isSelectNavigationKey,
   createImeInputController,
   createRemoteKeyboardController,
-} from "./keymap.js?v=0.13.0";
+} from "./keymap.js?v=0.13.1-exp.1";
 import {
   probeHevcWebCodecsSupport,
   WindowVideoDecoder,
   RemoteAudioPlayer,
-} from "./media.js?v=0.13.0";
+} from "./media.js?v=0.13.1-exp.1";
 import {
   ENHANCE_STORAGE_KEY,
   normalizeEnhanceLevel,
   paintVideoSource,
-} from "./enhance.js?v=0.13.0";
+} from "./enhance.js?v=0.13.1-exp.1";
 import {
   OpenUUHybridClient,
   DEFAULT_COORD_URL,
   DEFAULT_RELAY_URL,
   DEFAULT_RELAY_AUTH_TOKEN,
-} from "./transport.js?v=0.13.0";
+} from "./transport.js?v=0.13.1-exp.1";
 
 // Tag the master workbench window so child pop-outs spawned by other pop-outs can resolve it directly.
 window.__openuuMaster = true;
@@ -100,6 +100,21 @@ const state = {
   lastPaintByWindow: new Map(), // window_id -> performance.now()
   stageWatchTimer: null,
   lastStageRecoverAt: 0,
+  // 5-minute background/screen-off keepalive & seamless auto-reconnect state
+  hasActiveWorkbenchSession: false,
+  lastConnectParams: null,
+  resumeBundles: new Set(),
+  lastActiveBundleId: "",
+  isReconnecting: false,
+  isDialingReconnect: false,
+  suppressDisconnectCallback: false,
+  pendingReconnectOnVisible: false,
+  reconnectTimer: null,
+  reconnectAttempt: 0,
+  reconnectAuthRejected: false,
+  bgHiddenAt: 0,
+  bgFallbackTimer: null,
+  wakeLockSentinel: null,
 };
 
 // DOM references
@@ -169,6 +184,12 @@ const el = {
   btnMobileSend: document.getElementById("btn-mobile-send"),
   btnMobileSendEnter: document.getElementById("btn-mobile-send-enter"),
   btnMobileInputClose: document.getElementById("btn-mobile-input-close"),
+  reconnectOverlay: document.getElementById("reconnect-overlay"),
+  reconnectSpinner: document.getElementById("reconnect-spinner"),
+  reconnectTitle: document.getElementById("reconnect-title"),
+  reconnectSub: document.getElementById("reconnect-sub"),
+  btnReconnectRetry: document.getElementById("btn-reconnect-retry"),
+  btnReconnectHome: document.getElementById("btn-reconnect-home"),
   toastContainer: document.getElementById("toast-container"),
 };
 
@@ -1887,6 +1908,8 @@ function openRemoteApp(bundleId, windowId = 0, popOut = false) {
     popOut,
     createdAt: Date.now(),
   };
+  state.resumeBundles.add(bundleId);
+  state.lastActiveBundleId = bundleId;
   state.client.sendControl({
     type: "start_session",
     bundle_id: bundleId,
@@ -1906,6 +1929,16 @@ function selectActiveWindow(windowId) {
     stageKeyboard?.releaseAll();
   }
   state.activeWindowId = windowId;
+  if (windowId === FULL_DESKTOP_WINDOW_ID) {
+    state.lastActiveBundleId = FULL_DESKTOP_BUNDLE_ID;
+    state.resumeBundles.add(FULL_DESKTOP_BUNDLE_ID);
+  } else if (windowId) {
+    const bId = state.windows.get(windowId)?.bundle_id;
+    if (bId) {
+      state.lastActiveBundleId = bId;
+      state.resumeBundles.add(bId);
+    }
+  }
   renderWindowTabs();
   renderAppsSidebar();
   if (windowId) {
@@ -1949,6 +1982,16 @@ function removeWindowLocally(windowId, notifyHost = false) {
   }
   if (notifyHost) {
     state.client?.sendControl({ type: "stop_session", window_id: windowId });
+    if (windowId === FULL_DESKTOP_WINDOW_ID) {
+      state.resumeBundles.delete(FULL_DESKTOP_BUNDLE_ID);
+      if (state.lastActiveBundleId === FULL_DESKTOP_BUNDLE_ID) state.lastActiveBundleId = "";
+    } else if (closedInfo?.bundle_id) {
+      const rem = state.bundleToWindowIds.get(closedInfo.bundle_id);
+      if (!rem || rem.size === 0) {
+        state.resumeBundles.delete(closedInfo.bundle_id);
+        if (state.lastActiveBundleId === closedInfo.bundle_id) state.lastActiveBundleId = "";
+      }
+    }
   }
 
   if (state.activeWindowId === windowId) {
@@ -2936,21 +2979,397 @@ el.viewportWrap.addEventListener("drop", async (e) => {
   }
 });
 
-window.addEventListener("resize", () => fitStageCanvas());
-if (typeof ResizeObserver === "function" && el.viewportWrap) {
-  new ResizeObserver(() => fitStageCanvas()).observe(el.viewportWrap);
+const BG_KEEPALIVE_TIMEOUT_MS = 5 * 60 * 1000;
+
+const bgKeepAliveWorker = (() => {
+  try {
+    const src = `
+      let timer = null;
+      self.onmessage = (e) => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (e.data && e.data.cmd === "start") {
+          timer = setTimeout(() => { timer = null; self.postMessage("timeout"); }, e.data.ms || 300000);
+        }
+      };
+    `;
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "application/javascript" })));
+    w.onmessage = (e) => {
+      if (e.data === "timeout") handleBackgroundKeepAliveExpired();
+    };
+    return w;
+  } catch {
+    return null;
+  }
+})();
+
+async function syncScreenWakeLock() {
+  if (!("wakeLock" in navigator)) return;
+  const wantLock =
+    document.visibilityState === "visible" &&
+    Boolean(state.client) &&
+    state.hasActiveWorkbenchSession &&
+    !state.isReconnecting;
+  try {
+    if (wantLock && !state.wakeLockSentinel) {
+      const sentinel = await navigator.wakeLock.request("screen");
+      sentinel.addEventListener("release", () => {
+        if (state.wakeLockSentinel === sentinel) state.wakeLockSentinel = null;
+      });
+      state.wakeLockSentinel = sentinel;
+    } else if (!wantLock && state.wakeLockSentinel) {
+      const prev = state.wakeLockSentinel;
+      state.wakeLockSentinel = null;
+      await prev.release();
+    }
+  } catch {}
 }
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") {
-    if (state.client && state.activeWindowId && !isWindowDetached(state.activeWindowId)) {
+
+function areAllOpenUUViewsHidden() {
+  if (document.visibilityState === "visible") return false;
+  for (const popup of state.popups.values()) {
+    try {
+      if (popup.win && !popup.win.closed && popup.win.document?.visibilityState === "visible") {
+        return false;
+      }
+    } catch {}
+  }
+  try {
+    if (state.pipState?.pipWin && !state.pipState.pipWin.closed && state.pipState.pipWin.document?.visibilityState === "visible") {
+      return false;
+    }
+  } catch {}
+  return true;
+}
+
+function captureWebResumeBundles() {
+  if (state.activeWindowId === FULL_DESKTOP_WINDOW_ID) {
+    state.resumeBundles.add(FULL_DESKTOP_BUNDLE_ID);
+    state.lastActiveBundleId = FULL_DESKTOP_BUNDLE_ID;
+  } else if (state.activeWindowId) {
+    const bid = state.windows.get(state.activeWindowId)?.bundle_id;
+    if (bid) {
+      state.resumeBundles.add(bid);
+      state.lastActiveBundleId = bid;
+    }
+  }
+  for (const wid of state.openMainWindows) {
+    if (wid === FULL_DESKTOP_WINDOW_ID) {
+      state.resumeBundles.add(FULL_DESKTOP_BUNDLE_ID);
+    } else {
+      const bid = state.windows.get(wid)?.bundle_id;
+      if (bid) state.resumeBundles.add(bid);
+    }
+  }
+}
+
+function setReconnectOverlay(visible, detailText = "", isWarn = false, showRetry = false) {
+  if (!el.reconnectOverlay) return;
+  el.reconnectOverlay.hidden = !visible;
+  if (!visible) return;
+  const hostName = state.remoteName || "OpenUU Host";
+  if (el.reconnectTitle) {
+    el.reconnectTitle.textContent = t("reconnectTitle", state.lang).replace("{host}", hostName);
+  }
+  if (el.reconnectSub) {
+    el.reconnectSub.textContent = detailText || "";
+    el.reconnectSub.className = isWarn ? "reconnect-sub warn" : "reconnect-sub";
+  }
+  if (el.reconnectSpinner) {
+    el.reconnectSpinner.className = isWarn ? "reconnect-spinner warn" : "reconnect-spinner";
+  }
+  if (el.btnReconnectRetry) {
+    el.btnReconnectRetry.hidden = !showRetry;
+  }
+}
+
+function cancelBackgroundKeepAliveTimer() {
+  state.bgHiddenAt = 0;
+  if (bgKeepAliveWorker) {
+    bgKeepAliveWorker.postMessage({ cmd: "stop" });
+  }
+  if (state.bgFallbackTimer) {
+    clearTimeout(state.bgFallbackTimer);
+    state.bgFallbackTimer = null;
+  }
+}
+
+function startBackgroundKeepAliveTimer() {
+  if (state.bgHiddenAt > 0) return;
+  state.bgHiddenAt = Date.now();
+  if (bgKeepAliveWorker) {
+    bgKeepAliveWorker.postMessage({ cmd: "start", ms: BG_KEEPALIVE_TIMEOUT_MS });
+  }
+  if (state.bgFallbackTimer) clearTimeout(state.bgFallbackTimer);
+  state.bgFallbackTimer = setTimeout(() => {
+    state.bgFallbackTimer = null;
+    handleBackgroundKeepAliveExpired();
+  }, BG_KEEPALIVE_TIMEOUT_MS);
+}
+
+function handleBackgroundKeepAliveExpired() {
+  if (!state.hasActiveWorkbenchSession || !areAllOpenUUViewsHidden()) {
+    cancelBackgroundKeepAliveTimer();
+    return;
+  }
+  cancelBackgroundKeepAliveTimer();
+  suspendWebSessionForReconnect(t("reconnectSuspended", state.lang));
+  state.pendingReconnectOnVisible = true;
+}
+
+function resetTransportForReconnect() {
+  stageKeyboard?.releaseAll();
+  remoteTools?.resetOnDisconnect?.();
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  if (state.client) {
+    state.suppressDisconnectCallback = true;
+    try {
+      state.client.close(false);
+    } catch {}
+    state.suppressDisconnectCallback = false;
+    state.client = null;
+  }
+  for (const dec of state.decoders.values()) {
+    try { dec.close(); } catch {}
+  }
+  state.decoders.clear();
+  state.windows.clear();
+  state.seenInTopology.clear();
+  state.bundleToWindowIds.clear();
+  state.openMainWindows.clear();
+  state.lastPaintByWindow.clear();
+  state.pendingSelect = null;
+  state.lastViewportKey = "";
+  for (const entry of state.stageSubCanvases.values()) entry.canvas.remove();
+  state.stageSubCanvases.clear();
+}
+
+function suspendWebSessionForReconnect(detailMsg = "") {
+  captureWebResumeBundles();
+  resetTransportForReconnect();
+  state.isReconnecting = true;
+  el.connectScreen.hidden = true;
+  el.workbench.hidden = false;
+  setReconnectOverlay(true, detailMsg, false, false);
+  syncScreenWakeLock();
+}
+
+function buildHybridClient() {
+  return new OpenUUHybridClient({
+    onStep: (step) => {
+      const map = {
+        loading_wasm: "stepLoadingWasm",
+        resolving: "stepResolving",
+        iroh: "stepIroh",
+        webrtc: "stepWebRtc",
+      };
+      if (map[step]) {
+        const msg = t(map[step], state.lang);
+        if (state.isReconnecting) {
+          setReconnectOverlay(true, msg, false, state.reconnectAttempt >= 2);
+        } else {
+          setConnectStatus(msg, false);
+        }
+      }
+    },
+    onControlEvent: (evt) => handleControlEvent(evt),
+    onVideoFrame: (codec, flags, windowId, timestampUs, width, height, payload) => {
+      const dec = getOrCreateDecoder(windowId);
+      dec.decodePacket(codec, flags, timestampUs, width, height, payload);
+    },
+    onAudioFrame: (codec, flags, channels, sampleRate, timestampUs, payload) => {
+      state.audioPlayer.enqueuePacket(codec, flags, channels, sampleRate, timestampUs, payload);
+    },
+    onTelemetry: (tel) => {
+      state.telemetry = tel;
+      renderTelemetryBadge();
+    },
+    onTransportUpgraded: () => {
+      for (const wid of state.openMainWindows) {
+        state.client?.sendControl({ type: "request_keyframe", window_id: wid });
+      }
+      showToast(`⚡ ${formatLinkLabel(state.telemetry)}`);
+    },
+    onRelayFallback: () => {
+      for (const wid of state.openMainWindows) {
+        state.client?.sendControl({ type: "request_keyframe", window_id: wid });
+      }
+    },
+    onDisconnected: (reason) => {
+      if (state.suppressDisconnectCallback) return;
+      if (!state.hasActiveWorkbenchSession || !state.lastConnectParams) {
+        teardownSessionUI();
+        showToast(`${t("disconnectedMsg", state.lang)}${reason && reason !== "closed" ? `: ${reason}` : ""}`);
+        return;
+      }
+      const detail = reason && reason !== "closed" ? String(reason) : t("disconnectedMsg", state.lang);
+      suspendWebSessionForReconnect(detail);
+      if (areAllOpenUUViewsHidden()) {
+        state.pendingReconnectOnVisible = true;
+      } else {
+        scheduleWebAutoReconnect(state.reconnectAttempt === 0);
+      }
+    },
+  });
+}
+
+function scheduleWebAutoReconnect(immediate = false) {
+  if (!state.hasActiveWorkbenchSession || !state.lastConnectParams || state.reconnectAuthRejected) return;
+  if (areAllOpenUUViewsHidden()) {
+    state.pendingReconnectOnVisible = true;
+    return;
+  }
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  const attempt = state.reconnectAttempt++;
+  const delayMs = immediate ? 350 : Math.min(5000, 1200 * Math.max(1, Math.min(4, attempt)));
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    if (state.hasActiveWorkbenchSession && !areAllOpenUUViewsHidden() && !state.client) {
+      attemptWebAutoReconnect();
+    }
+  }, delayMs);
+}
+
+async function attemptWebAutoReconnect() {
+  if (!state.hasActiveWorkbenchSession || !state.lastConnectParams || state.isDialingReconnect || state.client) {
+    return;
+  }
+  state.isDialingReconnect = true;
+  state.isReconnecting = true;
+  state.reconnectAuthRejected = false;
+  setReconnectOverlay(true, t("stepResolving", state.lang), false, state.reconnectAttempt >= 2);
+
+  const client = buildHybridClient();
+  try {
+    const result = await client.connect(state.lastConnectParams);
+    if (!state.hasActiveWorkbenchSession) {
+      client.close(false);
+      return;
+    }
+    state.client = client;
+    state.isReconnecting = false;
+    state.pendingReconnectOnVisible = false;
+    state.reconnectAttempt = 0;
+    state.remoteOs = result.helloAck.os || state.remoteOs || "macos";
+    state.remoteName = result.helloAck.device_name || state.remoteName || "OpenUU Host";
+    el.hostNameBadge.textContent = `${state.remoteName} (${state.remoteOs})`;
+    setReconnectOverlay(false);
+    syncScreenWakeLock();
+
+    sendStreamQuality(Number(el.selQuality.value) || 0);
+    if (state.audioEnabled || state.muteHost) {
+      state.audioPlayer.setEnabled(state.audioEnabled);
+      client.sendControl({
+        type: "audio_control",
+        enabled: state.audioEnabled,
+        mute_host: state.muteHost,
+      });
+    }
+    syncMobileViewportToHost(true);
+    client.sendControl({ type: "list_apps_req", include_installed: true });
+
+    const bundles = Array.from(state.resumeBundles);
+    const preferred = state.lastActiveBundleId || bundles[0] || "";
+    if (preferred) {
+      state.pendingSelect = {
+        bundleId: preferred,
+        knownIds: new Set(),
+        popOut: false,
+        createdAt: Date.now(),
+      };
+    } else {
+      state.activeWindowId = 0;
+      el.canvasHost.hidden = true;
+      el.emptyStage.hidden = false;
+      syncEmptyStageText();
+    }
+    for (const bid of bundles) {
+      client.sendControl({
+        type: "start_session",
+        bundle_id: bid,
+        window_id: bid === FULL_DESKTOP_BUNDLE_ID ? FULL_DESKTOP_WINDOW_ID : 0,
+        max_fps: 60,
+        codec: state.hevcSupported ? 2 : 1,
+      });
+    }
+    renderWindowTabs();
+  } catch (err) {
+    try { client.close(false); } catch {}
+    const msg = String(err?.message || err);
+    const isAuth = msg.includes("设备代码不存在或访问密码错误") || msg.includes("401") || msg.includes("403");
+    state.reconnectAuthRejected = isAuth;
+    setReconnectOverlay(true, msg, isAuth, true);
+    if (!isAuth) {
+      scheduleWebAutoReconnect(false);
+    }
+  } finally {
+    state.isDialingReconnect = false;
+  }
+}
+
+function handleForegroundResume() {
+  const hiddenStarted = state.bgHiddenAt;
+  cancelBackgroundKeepAliveTimer();
+  syncScreenWakeLock();
+
+  if (!state.hasActiveWorkbenchSession) return;
+  if (state.client) {
+    if (state.activeWindowId && !isWindowDetached(state.activeWindowId)) {
       focusStageIme();
       const last = state.lastPaintByWindow.get(state.activeWindowId) || 0;
       if (performance.now() - last > 800) {
         triggerWindowKeyframeRecovery(state.activeWindowId, 800);
       }
     }
+    return;
+  }
+
+  if (hiddenStarted > 0 && Date.now() - hiddenStarted >= BG_KEEPALIVE_TIMEOUT_MS) {
+    setReconnectOverlay(true, t("reconnectSuspended", state.lang), false, false);
+  }
+  if (state.pendingReconnectOnVisible || (state.isReconnecting && !state.isDialingReconnect)) {
+    state.pendingReconnectOnVisible = false;
+    state.reconnectAttempt = 0;
+    state.reconnectAuthRejected = false;
+    attemptWebAutoReconnect();
+  }
+}
+
+window.addEventListener("resize", () => fitStageCanvas());
+if (typeof ResizeObserver === "function" && el.viewportWrap) {
+  new ResizeObserver(() => fitStageCanvas()).observe(el.viewportWrap);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    handleForegroundResume();
   } else {
     stageKeyboard.releaseAll();
+    syncScreenWakeLock();
+    if (state.hasActiveWorkbenchSession && areAllOpenUUViewsHidden()) {
+      if (state.reconnectTimer) {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+      }
+      if (state.client) {
+        startBackgroundKeepAliveTimer();
+      } else {
+        state.pendingReconnectOnVisible = true;
+      }
+    }
+  }
+});
+window.addEventListener("pageshow", () => {
+  if (document.visibilityState === "visible") handleForegroundResume();
+});
+window.addEventListener("online", () => {
+  if (state.hasActiveWorkbenchSession && !state.client && !areAllOpenUUViewsHidden()) {
+    state.reconnectAttempt = 0;
+    attemptWebAutoReconnect();
   }
 });
 
@@ -2980,63 +3399,36 @@ async function startConnect(ev) {
   el.btnConnect.textContent = t("connectingBtn", state.lang);
   setConnectStatus(t("stepLoadingWasm", state.lang), false);
 
-  const client = new OpenUUHybridClient({
-    onStep: (step) => {
-      const map = {
-        loading_wasm: "stepLoadingWasm",
-        resolving: "stepResolving",
-        iroh: "stepIroh",
-        webrtc: "stepWebRtc",
-      };
-      if (map[step]) setConnectStatus(t(map[step], state.lang), false);
+  const connectParams = {
+    mode: state.connectMode,
+    deviceCode: rawCode,
+    pin,
+    ticket,
+    coordUrl: el.inputCoordUrl.value.trim() || DEFAULT_COORD_URL,
+    relayUrl: el.inputRelayUrl.value.trim() || DEFAULT_RELAY_URL,
+    relayAuthToken: el.inputRelayToken.value.trim(),
+    turnConfig: {
+      url: el.inputTurnUrl.value.trim(),
+      username: el.inputTurnUser.value.trim(),
+      credential: el.inputTurnCred.value.trim(),
     },
-    onControlEvent: (evt) => handleControlEvent(evt),
-    onVideoFrame: (codec, flags, windowId, timestampUs, width, height, payload) => {
-      const dec = getOrCreateDecoder(windowId);
-      dec.decodePacket(codec, flags, timestampUs, width, height, payload);
-    },
-    onAudioFrame: (codec, flags, channels, sampleRate, timestampUs, payload) => {
-      state.audioPlayer.enqueuePacket(codec, flags, channels, sampleRate, timestampUs, payload);
-    },
-    onTelemetry: (tel) => {
-      state.telemetry = tel;
-      renderTelemetryBadge();
-    },
-    onTransportUpgraded: () => {
-      // Request fresh keyframes on all open windows so WebRTC P2P paints immediately!
-      for (const wid of state.openMainWindows) {
-        state.client?.sendControl({ type: "request_keyframe", window_id: wid });
-      }
-      showToast(`⚡ ${formatLinkLabel(state.telemetry)}`);
-    },
-    onRelayFallback: () => {
-      for (const wid of state.openMainWindows) {
-        state.client?.sendControl({ type: "request_keyframe", window_id: wid });
-      }
-    },
-    onDisconnected: (reason) => {
-      teardownSessionUI();
-      showToast(`${t("disconnectedMsg", state.lang)}${reason && reason !== "closed" ? `: ${reason}` : ""}`);
-    },
-  });
+  };
+
+  const client = buildHybridClient();
 
   try {
-    const result = await client.connect({
-      mode: state.connectMode,
-      deviceCode: rawCode,
-      pin,
-      ticket,
-      coordUrl: el.inputCoordUrl.value.trim() || DEFAULT_COORD_URL,
-      relayUrl: el.inputRelayUrl.value.trim() || DEFAULT_RELAY_URL,
-      relayAuthToken: el.inputRelayToken.value.trim(),
-      turnConfig: {
-        url: el.inputTurnUrl.value.trim(),
-        username: el.inputTurnUser.value.trim(),
-        credential: el.inputTurnCred.value.trim(),
-      },
-    });
+    const result = await client.connect(connectParams);
 
     state.client = client;
+    state.lastConnectParams = connectParams;
+    state.hasActiveWorkbenchSession = true;
+    state.isReconnecting = false;
+    state.pendingReconnectOnVisible = false;
+    state.reconnectAttempt = 0;
+    state.reconnectAuthRejected = false;
+    state.resumeBundles.clear();
+    state.lastActiveBundleId = "";
+    setReconnectOverlay(false);
     state.remoteOs = result.helloAck.os || "macos";
     state.remoteName = result.helloAck.device_name || "OpenUU Host";
     el.hostNameBadge.textContent = `${state.remoteName} (${state.remoteOs})`;
@@ -3062,6 +3454,7 @@ async function startConnect(ev) {
     el.workbench.hidden = false;
     el.sessionTelemetryBar.hidden = false;
     el.sessionTopActions.hidden = false;
+    syncScreenWakeLock();
 
     renderTouchFitButton();
     // Immediately inform Host about browser HEVC capability, touch viewport & fetch remote apps!
@@ -3078,11 +3471,29 @@ async function startConnect(ev) {
 }
 
 function teardownSessionUI() {
+  cancelBackgroundKeepAliveTimer();
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  state.hasActiveWorkbenchSession = false;
+  state.isReconnecting = false;
+  state.isDialingReconnect = false;
+  state.pendingReconnectOnVisible = false;
+  state.reconnectAttempt = 0;
+  state.reconnectAuthRejected = false;
+  state.resumeBundles.clear();
+  state.lastActiveBundleId = "";
+  setReconnectOverlay(false);
+
   stageKeyboard?.releaseAll();
   if (state.client) {
+    state.suppressDisconnectCallback = true;
     state.client.close(false);
+    state.suppressDisconnectCallback = false;
     state.client = null;
   }
+  syncScreenWakeLock();
   for (const wid of Array.from(state.popups.keys())) {
     closePopupSilently(wid);
   }
@@ -3267,6 +3678,12 @@ document.addEventListener("fullscreenchange", () => {
 });
 
 el.btnDisconnect.addEventListener("click", () => teardownSessionUI());
+el.btnReconnectHome?.addEventListener("click", () => teardownSessionUI());
+el.btnReconnectRetry?.addEventListener("click", () => {
+  state.reconnectAuthRejected = false;
+  state.reconnectAttempt = 0;
+  attemptWebAutoReconnect();
+});
 
 document.querySelectorAll("[data-shortcut]").forEach((btn) => {
   btn.addEventListener("click", () => {

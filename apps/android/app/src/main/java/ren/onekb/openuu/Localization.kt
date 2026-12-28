@@ -1165,6 +1165,14 @@ object L10n {
         "kbd.forward" to Entry("前进", "下一頁", "Forward"),
         "kbd.redo" to Entry("重做", "重做", "Redo"),
         "kbd.quit_app" to Entry("退出应用", "結束應用", "Quit App"),
+        "kbd.float_placeholder" to Entry("输入或语音转文字，点发送上屏…", "輸入或語音轉文字，點發送上屏…", "Type or dictate to send…"),
+        "kbd.float_direct_hint" to Entry("实时直通远端（退格/回车直达）", "即時直通遠端（退格/Enter直達）", "Live direct input to remote"),
+        "kbd.mode_box" to Entry("浮动框", "浮動框", "Box"),
+        "kbd.mode_direct" to Entry("直通", "直通", "Direct"),
+        "kbd.send_btn" to Entry("发送", "發送", "Send"),
+        "kbd.aux_keys_short" to Entry("按键", "按鍵", "Keys"),
+        "kbd.a11y_toggle_aux" to Entry("展开或收起虚拟快捷键", "展開或收起虛擬快捷鍵", "Toggle shortcut keys panel"),
+        "ws.toggle_auto_ime" to Entry("点击输入框自动弹出输入法", "點擊輸入框自動彈出輸入法", "Auto-open keyboard on text fields"),
 
         // Gesture Guide Dialog
         "gesture.title" to Entry("触控手势指南", "觸控手勢指南", "Touch Gesture Guide"),
@@ -1243,6 +1251,19 @@ object L10n {
         "hsvc.log_screen_off_on" to Entry("已关闭手机物理屏幕面板（局域网省电：%s）", "已關閉手機實體螢幕面板（區域網路省電：%s）", "Turned off physical display panel (LAN power-save: %s)"),
         "hsvc.log_screen_restored" to Entry("已恢复手机屏幕点亮（%s）", "已恢復手機螢幕點亮（%s）", "Restored physical display power (%s)"),
         "hsvc.log_screen_off_denied_pref" to Entry("已拒绝熄屏请求：本机未开启「局域网被控允许熄屏」", "已拒絕熄屏請求：本機未開啟「區域網路被控允許熄屏」", "Rejected screen-off: disabled on host"),
-        "hsvc.log_screen_off_denied_lan" to Entry("已拒绝熄屏请求：当前非物理局域网直连", "已拒絕熄屏請求：目前非實體區域網路直連", "Rejected screen-off: non-physical-LAN session")
+        "hsvc.log_screen_off_denied_lan" to Entry("已拒绝熄屏请求：当前非物理局域网直连", "已拒絕熄屏請求：目前非實體區域網路直連", "Rejected screen-off: non-physical-LAN session"),
+
+        // Background 5-Min Keepalive & Seamless Auto-Reconnect
+        "reconnect.keepalive_channel" to Entry("远程控制后台临时保活", "遠端控制背景臨時保活", "Remote Session Background Keepalive"),
+        "reconnect.keepalive_title" to Entry("正在保持与 %s 的连接", "正在保持與 %s 的連線", "Keeping session with %s alive"),
+        "reconnect.keepalive_body" to Entry("后台/息屏临时保活 5 分钟，超时未返回将自动断连省电", "背景/熄屏臨時保活 5 分鐘，逾時未返回將自動斷連省電", "Kept alive for 5 min in background; auto-suspends if not reopened"),
+        "reconnect.title" to Entry("正在自动重连至 %s…", "正在自動重連至 %s…", "Reconnecting to %s…"),
+        "reconnect.suspended" to Entry("后台超过 5 分钟已暂挂，返回后正在自动重连…", "背景超過 5 分鐘已暫掛，返回後正在自動重連…", "Paused after 5 min in background, reconnecting…"),
+        "reconnect.elapsed" to Entry("正在建立加密通道（已等待 %ds）", "正在建立加密通道（已等待 %ds）", "Establishing encrypted link (%ds)"),
+        "reconnect.retry_now" to Entry("立即重连", "立即重連", "Reconnect Now"),
+        "reconnect.back_home" to Entry("断开并返回首页", "中斷並返回首頁", "Disconnect & Return Home"),
+        "vm.log_bg_keepalive" to Entry("切换后台/息屏：启动 5 分钟临时保活", "切換背景/熄屏：啟動 5 分鐘臨時保活", "Background/screen-off: keeping session alive for 5 min"),
+        "vm.log_bg_timeout" to Entry("后台/息屏满 5 分钟未重新打开，已自动断连暂挂（重新打开后自动重连）", "背景/熄屏滿 5 分鐘未重新開啟，已自動斷連暫掛（重新開啟後自動重連）", "Backgrounded for 5 min without reopening: suspended connection (will auto-reconnect on reopen)"),
+        "vm.log_auto_reconnect" to Entry("正在自动重连远程设备: %s", "正在自動重連遠端裝置: %s", "Auto-reconnecting to %s")
     )
 }

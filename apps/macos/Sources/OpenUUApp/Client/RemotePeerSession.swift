@@ -105,6 +105,14 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
     var autoOpenFullDesktopOnConnect: Bool = false
     private var lastConnectUsedEmptyPassword: Bool = false
+    private var lastConnectNoTrust: Bool = false
+    @Published private(set) var hasActiveRemoteSession: Bool = false
+    private var resumeBundleIDsOnReconnect: Set<String> = []
+    private var isScreenAsleepOrSuspended: Bool = false
+    private var pendingReconnectOnScreenWake: Bool = false
+    private var isSuspendingForIdleScreen: Bool = false
+    private var autoReconnectTask: Task<Void, Never>?
+    private var autoReconnectAttempt: Int = 0
     var onReauthPinNeeded: ((RemotePeerSession) -> Void)?
     var showDebugHUD: Bool = false {
         didSet {
@@ -226,9 +234,18 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                         .components(separatedBy: " (")
                         .first?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? self.alias
+                    let wasReconnecting = self.hasActiveRemoteSession && !self.resumeBundleIDsOnReconnect.isEmpty
+                    let bundlesToRestore = self.resumeBundleIDsOnReconnect
+                    self.resumeBundleIDsOnReconnect.removeAll()
+                    self.autoReconnectTask?.cancel()
+                    self.autoReconnectTask = nil
+                    self.autoReconnectAttempt = 0
+                    self.pendingReconnectOnScreenWake = false
+                    self.hasActiveRemoteSession = true
                     self.remoteHostName = rawName
                     self.connectingStartedAt = nil
                     self.phase = .connected
+                    self.broadcastToSessionProxies(ParentToProxyControl(kind: .setReconnecting, boolValue: false, stringValue: ""))
                     self.toolsStore.updateConnectionState(connected: true, statusMessage: self.statusMessage)
                     self.audioPlayer.setMuted(self.isAudioMuted)
                     self.bridge.sendAudioControl(enabled: !self.isAudioMuted, muteHost: self.muteHostSpeakers)
@@ -245,22 +262,54 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     if self.autoOpenFullDesktopOnConnect {
                         self.autoOpenFullDesktopOnConnect = false
                         self.openFullDesktop()
+                    } else if wasReconnecting {
+                        for bid in bundlesToRestore {
+                            if bid == MultiWindowCaptureManager.fullDesktopBundleID {
+                                self.openFullDesktop()
+                            } else {
+                                self.openAppByBundleID(bid, fallbackName: bid)
+                            }
+                        }
                     }
                 } else if msg.hasPrefix("connect failed:") {
                     let rawReason = msg.replacingOccurrences(of: "connect failed:", with: "").trimmingCharacters(in: .whitespaces)
                     let isAuthReauthNeeded = self.lastConnectUsedEmptyPassword && rawReason.contains("设备代码不存在或访问密码错误")
+                    let isAnyAuthRejected = rawReason.contains("设备代码不存在或访问密码错误")
                     let reason = isAuthReauthNeeded ? L10n.t("status.reauth_pin_needed") : L10n.translateCoreMessage(rawReason)
-                    self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
-                    self.phase = .error(reason)
-                    if isAuthReauthNeeded {
-                        self.onReauthPinNeeded?(self)
+                    if self.hasActiveRemoteSession && !isAnyAuthRejected {
+                        self.prepareProxiesForReconnect(message: reason)
+                        self.phase = .connecting
+                        self.scheduleAutoReconnect(immediate: false)
+                    } else {
+                        self.hasActiveRemoteSession = false
+                        self.resumeBundleIDsOnReconnect.removeAll()
+                        self.cleanupSessionWindows()
+                        self.phase = .error(reason)
+                        if isAuthReauthNeeded {
+                            self.onReauthPinNeeded?(self)
+                        }
                     }
                     self.onStateMutated?()
                 } else if msg.contains("disconnected") {
-                    self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
-                    self.phase = .idle
+                    if self.hasActiveRemoteSession {
+                        self.captureResumeBundlesForReconnect()
+                        let reconnectMsg = self.isSuspendingForIdleScreen
+                            ? L10n.t("reconnect.suspended_idle")
+                            : L10n.f("reconnect.window_title", self.alias)
+                        self.prepareProxiesForReconnect(message: reconnectMsg)
+                        self.phase = .connecting
+                        self.statusMessage = reconnectMsg
+                        if self.isScreenAsleepOrSuspended || self.isSuspendingForIdleScreen {
+                            self.pendingReconnectOnScreenWake = true
+                        } else {
+                            self.scheduleAutoReconnect(immediate: self.autoReconnectAttempt == 0)
+                        }
+                    } else {
+                        self.cleanupSessionWindows()
+                        self.phase = .idle
+                    }
                     self.onStateMutated?()
                 } else if self.phase.isConnecting {
                     self.onStateMutated?()
@@ -747,9 +796,14 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         persistPassword: Bool? = nil
     ) {
         let trimmedPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        autoReconnectAttempt = 0
+        pendingReconnectOnScreenWake = false
         isEphemeral = ephemeral ?? noTrust
         persistPasswordOnConnect = persistPassword ?? (!noTrust && !trimmedPassword.isEmpty)
         lastConnectPassword = trimmedPassword
+        lastConnectNoTrust = noTrust
         autoOpenFullDesktopOnConnect = autoOpenDesktop
         lastConnectUsedEmptyPassword = trimmedPassword.isEmpty
         connectingStartedAt = Date()
@@ -762,12 +816,115 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
 
     func disconnect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        autoReconnectAttempt = 0
+        pendingReconnectOnScreenWake = false
+        hasActiveRemoteSession = false
+        resumeBundleIDsOnReconnect.removeAll()
         toolsStore.closeWindows()
         bridge.disconnect()
         cleanupSessionWindows()
         connectingStartedAt = nil
         phase = .idle
         onStatusLog?(L10n.f("log.session_disconnected", alias))
+    }
+
+    private func captureResumeBundlesForReconnect() {
+        var active = openedBundleIDs
+        for (winID, bid) in windowToBundleID where !locallyClosedWindows.contains(winID) {
+            active.insert(bid)
+        }
+        if !active.isEmpty {
+            resumeBundleIDsOnReconnect = active
+        }
+    }
+
+    private func prepareProxiesForReconnect(message: String) {
+        audioPlayer.stop()
+        link = nil
+        isWanMode = false
+        for task in earlyFallbackTasks.values {
+            task.cancel()
+        }
+        earlyFallbackTasks.removeAll()
+        earlyUnroutedVideo.removeAll()
+        broadcastToSessionProxies(ParentToProxyControl(kind: .setReconnecting, boolValue: true, stringValue: message))
+    }
+
+    private func scheduleAutoReconnect(immediate: Bool) {
+        guard hasActiveRemoteSession else { return }
+        if isScreenAsleepOrSuspended {
+            pendingReconnectOnScreenWake = true
+            return
+        }
+        autoReconnectTask?.cancel()
+        let attempt = autoReconnectAttempt
+        autoReconnectAttempt += 1
+        let delayMs = immediate ? 350 : min(5000, 1200 * max(1, min(4, attempt)))
+        autoReconnectTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard let self, !Task.isCancelled, self.hasActiveRemoteSession, !self.isScreenAsleepOrSuspended, !self.phase.isConnected else {
+                return
+            }
+            self.performAutoReconnectDial()
+        }
+    }
+
+    private func performAutoReconnectDial() {
+        guard hasActiveRemoteSession else { return }
+        connectingStartedAt = Date()
+        phase = .connecting
+        link = nil
+        let msg = L10n.f("reconnect.window_title", alias)
+        statusMessage = msg
+        broadcastToSessionProxies(ParentToProxyControl(kind: .setReconnecting, boolValue: true, stringValue: msg))
+        onStatusLog?(L10n.f("log.ctrl_auto_reconnect", alias))
+        onStateMutated?()
+        bridge.setClientNoTrust(lastConnectNoTrust)
+        _ = bridge.connectSmart(target: target, defaultPort: port, pin: lastConnectPassword)
+    }
+
+    func noteControllerScreenSlept() {
+        isScreenAsleepOrSuspended = true
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        if hasActiveRemoteSession && !phase.isConnected {
+            pendingReconnectOnScreenWake = true
+        }
+    }
+
+    func suspendForIdleScreenTimeout() {
+        guard hasActiveRemoteSession else { return }
+        captureResumeBundlesForReconnect()
+        isSuspendingForIdleScreen = true
+        bridge.disconnect()
+        let msg = L10n.t("reconnect.suspended_idle")
+        prepareProxiesForReconnect(message: msg)
+        isSuspendingForIdleScreen = false
+        pendingReconnectOnScreenWake = true
+        connectingStartedAt = nil
+        phase = .connecting
+        statusMessage = msg
+        onStatusLog?(L10n.f("log.ctrl_screen_off_timeout", alias))
+        onStateMutated?()
+    }
+
+    func noteControllerScreenWoke() {
+        isScreenAsleepOrSuspended = false
+        guard hasActiveRemoteSession else { return }
+        if phase.isConnected {
+            for winID in windowToDockKey.keys where !locallyClosedWindows.contains(winID) {
+                bridge.requestKeyframe(windowID: winID)
+            }
+            bridge.requestAppList()
+        } else if pendingReconnectOnScreenWake || autoReconnectTask == nil {
+            pendingReconnectOnScreenWake = false
+            autoReconnectAttempt = 0
+            performAutoReconnectDial()
+        }
     }
 
     func refreshLocalizedStrings() {

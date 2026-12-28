@@ -156,11 +156,12 @@ fun MainScreen(
 ) {
     val selectedTab by viewModel.selectedTab.collectAsState()
     val connectionPhase by viewModel.connectionPhase.collectAsState()
+    val hasActiveRemoteSession by viewModel.hasActiveRemoteSession.collectAsState()
     val notificationBanner by viewModel.notificationBanner.collectAsState()
     val showUpdateDialog = !BuildConfig.OPENUU_PLAY && viewModel.updater.showUpdateDialog.collectAsState().value
     var showGlobalSettingsSheet by remember { mutableStateOf(false) }
 
-    val showRemote = selectedTab == MainTab.REMOTE && connectionPhase.isConnected
+    val showRemote = selectedTab == MainTab.REMOTE && (connectionPhase.isConnected || hasActiveRemoteSession)
 
     Box(
         modifier = Modifier

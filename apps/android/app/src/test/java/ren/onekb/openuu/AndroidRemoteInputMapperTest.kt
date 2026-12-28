@@ -108,4 +108,54 @@ class AndroidRemoteInputMapperTest {
         assertEquals(MacKeyCodes.Y to MacModifiers.CONTROL, resolveContextMenuShortcut(android.R.id.redo, false))
         assertNull(resolveContextMenuShortcut(0, true))
     }
+
+    @Test
+    fun isRemoteTextInputCursor_andAutoImeReceiptEvaluation() {
+        assertTrue(isRemoteTextInputCursor("ibeam"))
+        assertTrue(isRemoteTextInputCursor("  IBeam "))
+        assertTrue(isRemoteTextInputCursor("text"))
+        assertFalse(isRemoteTextInputCursor("arrow"))
+        assertFalse(isRemoteTextInputCursor("pointing_hand"))
+
+        assertEquals("OPEN", evaluateAutoImeCursorReceipt("ibeam", elapsedSinceTapMs = 25L))
+        assertEquals("OPEN", evaluateAutoImeCursorReceipt("ibeam", elapsedSinceTapMs = 110L))
+        assertEquals("WAIT", evaluateAutoImeCursorReceipt("arrow", elapsedSinceTapMs = 30L))
+        assertEquals("CANCEL", evaluateAutoImeCursorReceipt("arrow", elapsedSinceTapMs = 150L))
+        assertEquals("CANCEL", evaluateAutoImeCursorReceipt("ibeam", elapsedSinceTapMs = 650L))
+    }
+
+    @Test
+    fun computeImeCanvasLiftPx_liftsOnlyWhenTappedPointOccludedByKeyboard() {
+        // Top input field (normY = 0.2) is well above keyboard -> zero lift
+        assertEquals(
+            0f,
+            computeImeCanvasLiftPx(
+                containerHeightPx = 2000f,
+                videoTopPx = 100f,
+                videoHeightPx = 1800f,
+                effectiveScale = 1f,
+                userPanY = 0f,
+                focusNormY = 0.2f,
+                bottomOccludedPx = 850f,
+                clearancePx = 60f
+            ),
+            0.01f
+        )
+
+        // Bottom input field (normY = 0.9 -> y = 1720) occluded by keyboard (safeBottom = 2000 - 850 - 60 = 1090) -> lift 630px
+        assertEquals(
+            630f,
+            computeImeCanvasLiftPx(
+                containerHeightPx = 2000f,
+                videoTopPx = 100f,
+                videoHeightPx = 1800f,
+                effectiveScale = 1f,
+                userPanY = 0f,
+                focusNormY = 0.9f,
+                bottomOccludedPx = 850f,
+                clearancePx = 60f
+            ),
+            0.01f
+        )
+    }
 }

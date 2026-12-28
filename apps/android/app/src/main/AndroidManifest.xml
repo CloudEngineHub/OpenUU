@@ -44,6 +44,12 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection|dataSync" />
 
+        <service
+            android:name=".ControllerKeepAliveService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <receiver
             android:name=".WirelessAdbPairingReceiver"
             android:enabled="true"

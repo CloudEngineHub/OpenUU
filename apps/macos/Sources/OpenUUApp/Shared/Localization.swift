@@ -1831,5 +1831,10 @@ enum L10n {
         "proxy.phone_screen_wake_tip": Entry(zhHans: "被控手机已熄屏 · 点击恢复亮屏", zhHant: "被控手機已熄屏 · 點擊恢復亮屏", en: "Phone Screen Is Off · Click to Wake"),
         "proxy.phone_screen_off_lan_only_tip": Entry(zhHans: "手机熄屏仅支持物理局域网直连", zhHant: "手機熄屏僅支援實體區域網路直連", en: "Phone Screen-Off Is Available on Physical LAN Only"),
         "proxy.phone_screen_off_disabled_host_tip": Entry(zhHans: "请先在被控手机端开启「局域网被控允许熄屏」", zhHant: "請先在被控手機端開啟「區域網路被控允許熄屏」", en: "Enable \"Allow Screen-Off on LAN\" on the Phone First"),
+        "reconnect.window_title": Entry(zhHans: "正在自动重连至 %@…", zhHant: "正在自動重連至 %@…", en: "Reconnecting to %@…"),
+        "reconnect.suspended_idle": Entry(zhHans: "息屏满 5 分钟已暂挂，亮屏后自动重连…", zhHant: "熄屏滿 5 分鐘已暫掛，亮屏後自動重連…", en: "Paused after 5 min screen-off, resuming on wake…"),
+        "log.ctrl_screen_off_keepalive": Entry(zhHans: "[控制端] 屏幕已休眠/锁屏：保持远程连接临时保活 5 分钟", zhHant: "[控制端] 螢幕已休眠/鎖定：保持遠端連線臨時保活 5 分鐘", en: "[Client] Display asleep/locked: keeping remote sessions alive for 5 min"),
+        "log.ctrl_screen_off_timeout": Entry(zhHans: "[%@] 息屏已满 5 分钟，已自动暂挂断连（唤醒后自动重连恢复窗口）", zhHant: "[%@] 熄屏已滿 5 分鐘，已自動暫掛斷連（喚醒後自動重連恢復視窗）", en: "[%@] Screen off for 5 min: suspended connection (will auto-reconnect on wake)"),
+        "log.ctrl_auto_reconnect": Entry(zhHans: "[%@] 正在自动重连并恢复远程窗口…", zhHant: "[%@] 正在自動重連並恢復遠端視窗…", en: "[%@] Auto-reconnecting and restoring remote windows…"),
     ]
 }

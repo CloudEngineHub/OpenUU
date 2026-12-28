@@ -12,7 +12,15 @@ struct RemoteWorkspaceContainer: View {
     let viewportSize: CGSize
     var onOpenGlobalSettings: () -> Void = {}
 
-    @State private var showKeyboardDock = false
+    @State private var showFloatingInputBar = false
+    @State private var showAuxKeyPanel = false
+    @State private var floatingDraftText = ""
+    @State private var floatingOverlayHeightPt: CGFloat = 0
+    @State private var systemKeyboardHeightPt: CGFloat = 0
+    @State private var lastTapFocusNormY: CGFloat?
+    @State private var pendingAutoImeTapAt: CFAbsoluteTime = 0
+    @State private var pendingAutoImeTapPreKind: String = "arrow"
+    @State private var pendingAutoImeFallbackTask: Task<Void, Never>?
     @State private var imeRequested = false
     @State private var imeRequestSeq: Int = 0
     @State private var isIMEEditing = false
@@ -78,6 +86,25 @@ struct RemoteWorkspaceContainer: View {
         hasHardwareKeyboard && viewModel.selectedWindowID != 0 && !isModalOverlayOpen
     }
 
+    private var isKeyboardUIActive: Bool {
+        showFloatingInputBar || showAuxKeyPanel || imeRequested || (!hasHardwareKeyboard && isIMEEditing) || systemKeyboardHeightPt > 0
+    }
+
+    private var showPortraitBottomDock: Bool {
+        viewModel.selectedWindowID != 0 && dockTabStrip && !isWideWorkspaceBar
+    }
+
+    private var canvasBottomOccludedPt: CGFloat {
+        guard isKeyboardUIActive else { return 0 }
+        let dockPt: CGFloat = showPortraitBottomDock ? 44 : 0
+        return max(0, systemKeyboardHeightPt + floatingOverlayHeightPt - dockPt)
+    }
+
+    private static func isRemoteTextInputCursor(_ kind: String) -> Bool {
+        let k = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return k == "ibeam" || k == "text"
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             // Keep MobileRemoteCanvasView in the exact same VStack slot across rotation/fullscreen
@@ -92,7 +119,7 @@ struct RemoteWorkspaceContainer: View {
                             touchMode: viewModel.touchMode,
                             isAdaptiveLayout: viewModel.effectiveWindowLayoutIsAdaptive,
                             canFitLayout: viewModel.canUseWindowLayoutFitting,
-                            showKeyboardDock: showKeyboardDock,
+                            showKeyboardDock: isKeyboardUIActive,
                             rttText: rttPillText,
                             showCollapseButton: false,
                             onStepBack: handleStepBack,
@@ -157,6 +184,8 @@ struct RemoteWorkspaceContainer: View {
                             resetToken: viewModel.canvasResetToken,
                             zoomCommandScale: viewModel.canvasZoomCommandScale,
                             zoomCommandToken: viewModel.canvasZoomCommandToken,
+                            imeBottomOccludedPt: canvasBottomOccludedPt,
+                            focusTargetNormY: lastTapFocusNormY ?? viewModel.cursorPos.y,
                             onZoomChanged: { scale in
                                 viewModel.canvasZoomScale = scale
                             },
@@ -217,16 +246,26 @@ struct RemoteWorkspaceContainer: View {
                                 } else {
                                     viewModel.manualFullscreen.toggle()
                                 }
+                            },
+                            onSingleLeftTap: { tappedNorm in
+                                lastTapFocusNormY = min(max(tappedNorm.y, 0), 1)
+                                if viewModel.autoImeOnIBeam && !hasHardwareKeyboard && !viewModel.isRemoteAndroidHost {
+                                    scheduleAutoImeTapWatch()
+                                }
+                            },
+                            onCancelPendingTap: {
+                                cancelAutoImeTapWatch()
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
 
-                    if viewModel.selectedWindowID != 0 && (showKeyboardDock || hasHardwareKeyboard) {
+                    let useVisibleFloatingField = showFloatingInputBar && !viewModel.floatingImeDirectMode && imeRequested
+                    if viewModel.selectedWindowID != 0 {
                         DirectRemoteIMEHost(
-                            imeRequested: imeRequested,
+                            imeRequested: imeRequested && viewModel.floatingImeDirectMode,
                             imeRequestSeq: imeRequestSeq,
-                            hardwareCaptureActive: shouldCaptureHardwareKeyboard,
+                            hardwareCaptureActive: shouldCaptureHardwareKeyboard && !useVisibleFloatingField,
                             onCommitText: { text in
                                 viewModel.handleDirectIMEInput(text)
                             },
@@ -248,10 +287,17 @@ struct RemoteWorkspaceContainer: View {
                                 imeComposingPreview = preview
                             },
                             onEditingChanged: { editing in
-                                isIMEEditing = editing
-                                if !editing && imeRequested {
-                                    imeRequested = false
-                                    imeComposingPreview = ""
+                                if viewModel.floatingImeDirectMode || !showFloatingInputBar {
+                                    isIMEEditing = editing
+                                    if !editing && imeRequested && viewModel.floatingImeDirectMode {
+                                        imeRequested = false
+                                        imeComposingPreview = ""
+                                        if !showAuxKeyPanel {
+                                            withAnimation(.easeOut(duration: 0.14)) {
+                                                showFloatingInputBar = false
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         )
@@ -279,7 +325,7 @@ struct RemoteWorkspaceContainer: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(
                     GeometryReader { canvasGeo in
-                        let kbOpen = showKeyboardDock || imeRequested || (!hasHardwareKeyboard && isIMEEditing)
+                        let kbOpen = isKeyboardUIActive
                         Color.clear
                             .onAppear {
                                 viewModel.reportCanvasViewport(size: canvasGeo.size, isKeyboardOpen: kbOpen)
@@ -287,7 +333,7 @@ struct RemoteWorkspaceContainer: View {
                             .onChange(of: canvasGeo.size) { _, newSize in
                                 viewModel.reportCanvasViewport(
                                     size: newSize,
-                                    isKeyboardOpen: showKeyboardDock || imeRequested || (!hasHardwareKeyboard && isIMEEditing)
+                                    isKeyboardOpen: isKeyboardUIActive
                                 )
                             }
                             .onChange(of: kbOpen) { _, nowOpen in
@@ -296,23 +342,12 @@ struct RemoteWorkspaceContainer: View {
                     }
                 )
 
-                if viewModel.selectedWindowID != 0 && showKeyboardDock {
-                    MacKeyboardAndIMEDock(
-                        viewModel: viewModel,
-                        isIMEActive: isIMEEditing || imeRequested,
-                        composingPreview: imeComposingPreview,
-                        onToggleIME: toggleSystemIMEOnly,
-                        onCloseDock: closeKeyboardDockAndIME
-                    )
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if viewModel.selectedWindowID != 0 && dockTabStrip && !isWideWorkspaceBar {
+                if showPortraitBottomDock {
                     MobileBottomInputDock(
                         touchMode: viewModel.touchMode,
                         isAdaptiveLayout: viewModel.effectiveWindowLayoutIsAdaptive,
                         canFitLayout: viewModel.canUseWindowLayoutFitting,
-                        showKeyboardDock: showKeyboardDock,
+                        showKeyboardDock: isKeyboardUIActive,
                         onToggleTouchMode: toggleTouchMode,
                         onToggleLayoutMode: { viewModel.toggleWindowLayoutMode() },
                         onToggleKeyboard: toggleKeyboardDockAndIME,
@@ -325,6 +360,7 @@ struct RemoteWorkspaceContainer: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(.keyboard, edges: .bottom)
 
             // Fullscreen Auto-Revealed / Manual Overlay Bar
             if overlayTabStripVisible {
@@ -337,7 +373,7 @@ struct RemoteWorkspaceContainer: View {
                             touchMode: viewModel.touchMode,
                             isAdaptiveLayout: viewModel.effectiveWindowLayoutIsAdaptive,
                             canFitLayout: viewModel.canUseWindowLayoutFitting,
-                            showKeyboardDock: showKeyboardDock,
+                            showKeyboardDock: isKeyboardUIActive,
                             rttText: rttPillText,
                             showCollapseButton: true,
                             onStepBack: handleStepBack,
@@ -405,7 +441,7 @@ struct RemoteWorkspaceContainer: View {
                                 touchMode: viewModel.touchMode,
                                 isAdaptiveLayout: viewModel.effectiveWindowLayoutIsAdaptive,
                                 canFitLayout: viewModel.canUseWindowLayoutFitting,
-                                showKeyboardDock: showKeyboardDock,
+                                showKeyboardDock: isKeyboardUIActive,
                                 onToggleTouchMode: toggleTouchMode,
                                 onToggleLayoutMode: { viewModel.toggleWindowLayoutMode() },
                                 onToggleKeyboard: {
@@ -447,10 +483,127 @@ struct RemoteWorkspaceContainer: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(30)
             }
+
+            // Floating Input Box & Decoupled Virtual Shortcut Overlay (hovers above system keyboard without squashing video)
+            if viewModel.selectedWindowID != 0 && (showFloatingInputBar || showAuxKeyPanel) {
+                let extraBottomPad: CGFloat = (systemKeyboardHeightPt <= 1 && !imeRequested && showPortraitBottomDock) ? 48 : 6
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    VStack(spacing: 6) {
+                        if showAuxKeyPanel {
+                            MacKeyboardAndIMEDock(
+                                viewModel: viewModel,
+                                isIMEActive: isIMEEditing || imeRequested || systemKeyboardHeightPt > 0,
+                                composingPreview: imeComposingPreview,
+                                onToggleIME: toggleSystemIMEOnly,
+                                onCloseDock: {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        showAuxKeyPanel = false
+                                    }
+                                }
+                            )
+                            .background(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(Color(red: 20 / 255, green: 20 / 255, blue: 25 / 255, opacity: 0.94))
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .stroke(OpenUUTheme.popoverBorder, lineWidth: 0.75)
+                            )
+                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+
+                        if showFloatingInputBar {
+                            IOSFloatingRemoteInputCapsule(
+                                draftText: $floatingDraftText,
+                                isDirectMode: viewModel.floatingImeDirectMode,
+                                isIMERequested: imeRequested && !viewModel.floatingImeDirectMode,
+                                imeRequestSeq: imeRequestSeq,
+                                composingPreview: imeComposingPreview,
+                                showAuxKeyPanel: showAuxKeyPanel,
+                                onRequestDirectIME: {
+                                    imeRequested = true
+                                    imeRequestSeq += 1
+                                },
+                                onToggleDirectMode: {
+                                    if !viewModel.floatingImeDirectMode && !floatingDraftText.isEmpty {
+                                        viewModel.handleDirectIMEInput(floatingDraftText)
+                                        floatingDraftText = ""
+                                    }
+                                    viewModel.floatingImeDirectMode.toggle()
+                                    showFloatingInputBar = true
+                                    imeRequested = true
+                                    imeRequestSeq += 1
+                                },
+                                onSubmitDraft: { textToSend in
+                                    if !textToSend.isEmpty {
+                                        viewModel.handleDirectIMEInput(textToSend)
+                                    }
+                                    floatingDraftText = ""
+                                },
+                                onSendBackspace: { isRepeat in
+                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.delete, isRepeat: isRepeat)
+                                },
+                                onSendReturn: {
+                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.returnKey)
+                                },
+                                onToggleAuxPanel: {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        showAuxKeyPanel.toggle()
+                                    }
+                                },
+                                onEditingStateChanged: { editing in
+                                    if !viewModel.floatingImeDirectMode {
+                                        isIMEEditing = editing
+                                        if !editing && imeRequested {
+                                            imeRequested = false
+                                            if !showAuxKeyPanel {
+                                                withAnimation(.easeOut(duration: 0.14)) {
+                                                    showFloatingInputBar = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                onCloseBar: {
+                                    imeRequested = false
+                                    isIMEEditing = false
+                                    imeComposingPreview = ""
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        showFloatingInputBar = false
+                                    }
+                                }
+                            )
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .frame(maxWidth: 640)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, extraBottomPad)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { floatingOverlayHeightPt = geo.size.height }
+                                .onChange(of: geo.size.height) { _, h in floatingOverlayHeightPt = h }
+                        }
+                    )
+                }
+                .zIndex(28)
+            }
+
+            // Auto-Reconnect Loading Overlay (keeps user in remote workspace instead of jumping home)
+            if !viewModel.phase.isConnected || viewModel.isReconnectingInWorkspace {
+                RemoteReconnectLoadingOverlay(viewModel: viewModel)
+                    .transition(.opacity)
+                    .zIndex(60)
+            }
         }
         .background(isImmersive ? Color.black : OpenUUTheme.background)
         .animation(.easeOut(duration: 0.2), value: overlayTabStripVisible)
         .animation(.easeOut(duration: 0.2), value: viewModel.windowSwitchNotice)
+        .animation(.easeOut(duration: 0.2), value: viewModel.isReconnectingInWorkspace)
         .onChange(of: viewModel.proactiveTabRevealTick) { _, tick in
             guard tick > 0, isImmersive, !viewModel.pinLandscapeTabBar else { return }
             tabRevealTask?.cancel()
@@ -476,6 +629,27 @@ struct RemoteWorkspaceContainer: View {
         }
         .onDisappear {
             tabRevealTask?.cancel()
+            pendingAutoImeFallbackTask?.cancel()
+        }
+        .onChange(of: viewModel.selectedWindowID) { _, newWinID in
+            cancelAutoImeTapWatch()
+            lastTapFocusNormY = nil
+            if newWinID == 0 {
+                closeKeyboardDockAndIME()
+            }
+        }
+        .onChange(of: viewModel.cursorUpdateSeq) { _, _ in
+            handleCursorUpdateForAutoIME()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            if let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                let screenH = UIScreen.main.bounds.height
+                let overlap = max(0, screenH - endFrame.minY)
+                systemKeyboardHeightPt = overlap
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            systemKeyboardHeightPt = 0
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in
             hasHardwareKeyboard = (GCKeyboard.coalesced != nil)
@@ -551,25 +725,87 @@ struct RemoteWorkspaceContainer: View {
 
     // MARK: Actions & Compact Overlays
 
-    private func openKeyboardDockAndIME() {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            showKeyboardDock = true
+    private func scheduleAutoImeTapWatch() {
+        pendingAutoImeFallbackTask?.cancel()
+        pendingAutoImeTapAt = CFAbsoluteTimeGetCurrent()
+        pendingAutoImeTapPreKind = viewModel.cursorKind
+        if Self.isRemoteTextInputCursor(pendingAutoImeTapPreKind) {
+            let baselineSeq = viewModel.cursorUpdateSeq
+            let rttMs = min(max(Int(viewModel.linkRttMs), 15), 160)
+            let waitNs = UInt64(rttMs + 105) * 1_000_000
+            pendingAutoImeFallbackTask = Task {
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    // Fallback for older Hosts that omit duplicate CursorUpdate("ibeam") when cursorKind didn't change
+                    if pendingAutoImeTapAt > 0,
+                       viewModel.cursorUpdateSeq == baselineSeq,
+                       Self.isRemoteTextInputCursor(viewModel.cursorKind),
+                       viewModel.autoImeOnIBeam,
+                       !hasHardwareKeyboard,
+                       viewModel.selectedWindowID != 0,
+                       !isModalOverlayOpen,
+                       !viewModel.isRemoteAndroidHost {
+                        pendingAutoImeTapAt = 0
+                        openKeyboardDockAndIME()
+                    }
+                }
+            }
         }
-        imeRequested = true
-        imeRequestSeq += 1
+    }
+
+    private func cancelAutoImeTapWatch() {
+        pendingAutoImeTapAt = 0
+        pendingAutoImeFallbackTask?.cancel()
+        pendingAutoImeFallbackTask = nil
+    }
+
+    private func handleCursorUpdateForAutoIME() {
+        guard pendingAutoImeTapAt > 0 else { return }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - pendingAutoImeTapAt) * 1000.0
+        guard viewModel.autoImeOnIBeam,
+              !hasHardwareKeyboard,
+              viewModel.selectedWindowID != 0,
+              !isModalOverlayOpen,
+              !viewModel.isRemoteAndroidHost,
+              elapsedMs >= 0,
+              elapsedMs <= 520.0 else {
+            if elapsedMs > 520.0 || !viewModel.autoImeOnIBeam {
+                cancelAutoImeTapWatch()
+            }
+            return
+        }
+        if Self.isRemoteTextInputCursor(viewModel.cursorKind) {
+            cancelAutoImeTapWatch()
+            openKeyboardDockAndIME()
+        } else if elapsedMs >= 130.0 {
+            cancelAutoImeTapWatch()
+        }
+    }
+
+    private func openKeyboardDockAndIME() {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showFloatingInputBar = true
+        }
+        if !(isIMEEditing && imeRequested) {
+            imeRequested = true
+            imeRequestSeq += 1
+        }
     }
 
     private func closeKeyboardDockAndIME() {
         imeRequested = false
         isIMEEditing = false
         imeComposingPreview = ""
-        withAnimation(.easeInOut(duration: 0.18)) {
-            showKeyboardDock = false
+        floatingOverlayHeightPt = 0
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showFloatingInputBar = false
+            showAuxKeyPanel = false
         }
     }
 
     private func toggleKeyboardDockAndIME() {
-        if !showKeyboardDock {
+        if !isKeyboardUIActive {
             openKeyboardDockAndIME()
         } else {
             closeKeyboardDockAndIME()
@@ -577,13 +813,18 @@ struct RemoteWorkspaceContainer: View {
     }
 
     private func toggleSystemIMEOnly() {
-        if isIMEEditing || imeRequested {
+        if isIMEEditing || imeRequested || systemKeyboardHeightPt > 0 {
             imeRequested = false
             isIMEEditing = false
             imeComposingPreview = ""
+            if !showAuxKeyPanel {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    showFloatingInputBar = false
+                }
+            }
         } else {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                showKeyboardDock = true
+            withAnimation(.easeInOut(duration: 0.16)) {
+                showFloatingInputBar = true
             }
             imeRequested = true
             imeRequestSeq += 1
@@ -598,13 +839,18 @@ struct RemoteWorkspaceContainer: View {
             }
             return
         }
-        if imeRequested || (!hasHardwareKeyboard && isIMEEditing) {
+        if imeRequested || (!hasHardwareKeyboard && isIMEEditing) || systemKeyboardHeightPt > 0 {
             imeRequested = false
             isIMEEditing = false
             imeComposingPreview = ""
+            if !showAuxKeyPanel {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    showFloatingInputBar = false
+                }
+            }
             return
         }
-        if showKeyboardDock {
+        if showAuxKeyPanel || showFloatingInputBar {
             closeKeyboardDockAndIME()
             return
         }
@@ -2248,6 +2494,10 @@ private struct SessionControlSheet: View {
                     sheetDivider
                     sheetToggleRow(L10n.t("ws.toggle_mute_host"), isOn: $viewModel.muteHostAudio)
                         .disabled(!viewModel.remoteAudioEnabled)
+                    if !viewModel.isRemoteAndroidHost {
+                        sheetDivider
+                        sheetToggleRow(L10n.t("ws.toggle_auto_ime"), isOn: $viewModel.autoImeOnIBeam)
+                    }
                     sheetDivider
                     sheetToggleRow(L10n.t("ws.toggle_pin_bar"), isOn: $viewModel.pinLandscapeTabBar)
                     if !isLandscape && viewModel.selectedWindowID != 0 {
@@ -2363,6 +2613,375 @@ private struct SessionControlSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Floating Input Capsule & Visible Native Buffer TextField
+
+private struct IOSFloatingRemoteInputCapsule: View {
+    @Binding var draftText: String
+    let isDirectMode: Bool
+    let isIMERequested: Bool
+    let imeRequestSeq: Int
+    let composingPreview: String
+    let showAuxKeyPanel: Bool
+    let onRequestDirectIME: () -> Void
+    let onToggleDirectMode: () -> Void
+    let onSubmitDraft: (String) -> Void
+    let onSendBackspace: (Bool) -> Void
+    let onSendReturn: () -> Void
+    let onToggleAuxPanel: () -> Void
+    let onEditingStateChanged: (Bool) -> Void
+    let onCloseBar: () -> Void
+
+    @State private var commitTriggerSeq: Int = 0
+    @State private var clearTriggerSeq: Int = 0
+
+    var body: some View {
+        HStack(spacing: 5) {
+            // Mode switch chip: Visible Floating Box <-> Live Direct Stream
+            Button(action: onToggleDirectMode) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(isDirectMode ? OpenUUTheme.liveDot : OpenUUTheme.textPrimary)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(isDirectMode ? L10n.t("kbd.mode_direct") : L10n.t("kbd.mode_box"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isDirectMode ? OpenUUTheme.liveDot : OpenUUTheme.textPrimary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 33)
+                .background(
+                    isDirectMode ? OpenUUTheme.activeTab : OpenUUTheme.elevated,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isDirectMode ? OpenUUTheme.liveDot.opacity(0.6) : OpenUUTheme.hairline, lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+
+            // Center field: Native editable floating input box OR direct live stream bar
+            if !isDirectMode {
+                IOSFloatingBufferHost(
+                    text: $draftText,
+                    placeholder: L10n.t("kbd.float_placeholder"),
+                    imeRequested: isIMERequested,
+                    imeRequestSeq: imeRequestSeq,
+                    commitTriggerSeq: commitTriggerSeq,
+                    clearTriggerSeq: clearTriggerSeq,
+                    onSubmitDraft: onSubmitDraft,
+                    onEmptyBackspace: onSendBackspace,
+                    onEmptyReturn: onSendReturn,
+                    onEditingChanged: onEditingStateChanged
+                )
+                .frame(height: 33)
+                .padding(.horizontal, 9)
+                .background(
+                    Color(red: 14 / 255, green: 14 / 255, blue: 18 / 255),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(OpenUUTheme.hairline, lineWidth: 0.5)
+                )
+            } else {
+                Button(action: onRequestDirectIME) {
+                    HStack {
+                        Text(composingPreview.isEmpty ? L10n.t("kbd.float_direct_hint") : L10n.f("kbd.composing", composingPreview))
+                            .font(.system(size: 12, design: composingPreview.isEmpty ? .default : .monospaced))
+                            .foregroundStyle(composingPreview.isEmpty ? OpenUUTheme.textSecondary : OpenUUTheme.liveDot)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 33)
+                    .background(
+                        Color(red: 14 / 255, green: 14 / 255, blue: 18 / 255),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(OpenUUTheme.hairline, lineWidth: 0.5)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Right quick action cluster
+            if !isDirectMode && !draftText.isEmpty {
+                Button {
+                    clearTriggerSeq += 1
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(OpenUUTheme.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(OpenUUTheme.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    commitTriggerSeq += 1
+                } label: {
+                    Text(L10n.t("kbd.send_btn"))
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(OpenUUTheme.background)
+                        .padding(.horizontal, 10)
+                        .frame(height: 33)
+                        .background(OpenUUTheme.primaryCTA, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else {
+                IOSSimKeyCap(label: "⌫", repeatable: true, height: 33) { rep in
+                    onSendBackspace(rep)
+                }
+                .frame(width: 34)
+
+                IOSSimKeyCap(label: "⏎", emphasized: true, height: 33) { _ in
+                    onSendReturn()
+                }
+                .frame(width: 34)
+            }
+
+            // Secondary virtual shortcut panel toggle (decoupled from IME focus!)
+            Button(action: onToggleAuxPanel) {
+                HStack(spacing: 2) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: showAuxKeyPanel ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 9.5, weight: .bold))
+                }
+                .foregroundStyle(showAuxKeyPanel ? OpenUUTheme.background : OpenUUTheme.textPrimary)
+                .padding(.horizontal, 7)
+                .frame(height: 33)
+                .background(
+                    showAuxKeyPanel ? OpenUUTheme.primaryCTA : OpenUUTheme.elevated,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(showAuxKeyPanel ? OpenUUTheme.primaryCTA : OpenUUTheme.hairline, lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("kbd.a11y_toggle_aux"))
+
+            // Close floating input bar & hide soft keyboard
+            Button(action: onCloseBar) {
+                Image(systemName: "keyboard.chevron.compact.down")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(OpenUUTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 21 / 255, green: 21 / 255, blue: 27 / 255, opacity: 0.95))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(OpenUUTheme.popoverBorder, lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.48), radius: 12, y: 4)
+    }
+}
+
+private struct IOSFloatingBufferHost: UIViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let imeRequested: Bool
+    let imeRequestSeq: Int
+    let commitTriggerSeq: Int
+    let clearTriggerSeq: Int
+    let onSubmitDraft: (String) -> Void
+    let onEmptyBackspace: (Bool) -> Void
+    let onEmptyReturn: () -> Void
+    let onEditingChanged: (Bool) -> Void
+
+    func makeUIView(context: Context) -> IOSFloatingBufferTextField {
+        let tf = IOSFloatingBufferTextField()
+        applyCallbacks(to: tf)
+        tf.updatePlaceholder(placeholder)
+        tf.syncExternalText(text)
+        return tf
+    }
+
+    func updateUIView(_ uiView: IOSFloatingBufferTextField, context: Context) {
+        applyCallbacks(to: uiView)
+        uiView.updatePlaceholder(placeholder)
+
+        if uiView.lastClearTriggerSeq != clearTriggerSeq {
+            uiView.lastClearTriggerSeq = clearTriggerSeq
+            uiView.clearAllText()
+        } else if uiView.lastCommitTriggerSeq != commitTriggerSeq {
+            uiView.lastCommitTriggerSeq = commitTriggerSeq
+            uiView.commitCurrentDraftOrEmptyReturn()
+        } else {
+            uiView.syncExternalText(text)
+        }
+
+        if imeRequested {
+            if uiView.lastShownSeq != imeRequestSeq || !uiView.isFirstResponder {
+                uiView.lastShownSeq = imeRequestSeq
+                uiView.wasRequested = true
+                DispatchQueue.main.async {
+                    if uiView.window != nil && !uiView.isFirstResponder {
+                        _ = uiView.becomeFirstResponder()
+                    }
+                }
+            }
+        } else if uiView.wasRequested || uiView.isFirstResponder {
+            uiView.wasRequested = false
+            DispatchQueue.main.async {
+                if uiView.isFirstResponder {
+                    _ = uiView.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    static func dismantleUIView(_ uiView: IOSFloatingBufferTextField, coordinator: ()) {
+        if uiView.isFirstResponder {
+            _ = uiView.resignFirstResponder()
+        }
+    }
+
+    private func applyCallbacks(to tf: IOSFloatingBufferTextField) {
+        tf.onDraftChanged = { updated in
+            if text != updated {
+                text = updated
+            }
+        }
+        tf.onSubmitDraft = onSubmitDraft
+        tf.onEmptyBackspace = onEmptyBackspace
+        tf.onEmptyReturn = onEmptyReturn
+        tf.onEditingStateChanged = onEditingChanged
+    }
+}
+
+private final class IOSFloatingBufferTextField: UITextField, UITextFieldDelegate {
+    var onDraftChanged: ((String) -> Void)?
+    var onSubmitDraft: ((String) -> Void)?
+    var onEmptyBackspace: ((Bool) -> Void)?
+    var onEmptyReturn: (() -> Void)?
+    var onEditingStateChanged: ((Bool) -> Void)?
+
+    var lastShownSeq: Int = -1
+    var lastCommitTriggerSeq: Int = 0
+    var lastClearTriggerSeq: Int = 0
+    var wasRequested: Bool = false
+    private var suppressSync: Bool = false
+    private var currentPlaceholderText: String = ""
+
+    override var hasText: Bool {
+        // Keep software keyboard Backspace active even when draft is empty so empty-field Backspace passes through to remote!
+        true
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        backgroundColor = .clear
+        textColor = UIColor(red: 244 / 255, green: 244 / 255, blue: 246 / 255, alpha: 1.0)
+        tintColor = UIColor(red: 48 / 255, green: 209 / 255, blue: 88 / 255, alpha: 1.0)
+        font = .systemFont(ofSize: 14)
+        autocapitalizationType = .sentences
+        autocorrectionType = .default
+        returnKeyType = .send
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
+        addTarget(self, action: #selector(handleTextChanged), for: .editingChanged)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updatePlaceholder(_ text: String) {
+        guard currentPlaceholderText != text else { return }
+        currentPlaceholderText = text
+        attributedPlaceholder = NSAttributedString(
+            string: text,
+            attributes: [
+                .foregroundColor: UIColor(red: 126 / 255, green: 126 / 255, blue: 138 / 255, alpha: 1.0),
+                .font: UIFont.systemFont(ofSize: 13.5)
+            ]
+        )
+    }
+
+    func syncExternalText(_ external: String) {
+        guard markedTextRange == nil else { return }
+        let cur = text ?? ""
+        guard cur != external else { return }
+        suppressSync = true
+        text = external
+        suppressSync = false
+    }
+
+    func clearAllText() {
+        suppressSync = true
+        if markedTextRange != nil {
+            unmarkText()
+        }
+        text = ""
+        suppressSync = false
+        onDraftChanged?("")
+    }
+
+    func commitCurrentDraftOrEmptyReturn() {
+        suppressSync = true
+        if markedTextRange != nil {
+            unmarkText()
+        }
+        let snapshot = text ?? ""
+        text = ""
+        suppressSync = false
+        onDraftChanged?("")
+        if !snapshot.isEmpty {
+            onSubmitDraft?(snapshot)
+        } else {
+            onEmptyReturn?()
+        }
+    }
+
+    override func deleteBackward() {
+        if markedTextRange == nil && (text ?? "").isEmpty {
+            onEmptyBackspace?(false)
+            return
+        }
+        super.deleteBackward()
+        if !suppressSync {
+            onDraftChanged?(text ?? "")
+        }
+    }
+
+    @objc private func handleTextChanged() {
+        guard !suppressSync else { return }
+        onDraftChanged?(text ?? "")
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        if markedTextRange != nil {
+            return true
+        }
+        commitCurrentDraftOrEmptyReturn()
+        return false
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        onEditingStateChanged?(true)
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        onEditingStateChanged?(false)
     }
 }
 
@@ -3383,5 +4002,111 @@ private struct DebugTelemetryHUDView: View {
                 )
         )
         .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Seamless Auto-Reconnect Loading Overlay
+
+private struct RemoteReconnectLoadingOverlay: View {
+    @ObservedObject var viewModel: MobileSessionViewModel
+    @State private var now = Date()
+    private let tickTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        let elapsed = viewModel.elapsedConnectingSeconds(at: now)
+        let isAuthError = viewModel.lastConnectWasAuthRejected
+
+        ZStack {
+            Color.black.opacity(0.64)
+                .ignoresSafeArea()
+
+            VStack(spacing: 16) {
+                if isAuthError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(OpenUUTheme.warning)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(OpenUUTheme.textPrimary)
+                        .scaleEffect(1.25)
+                        .padding(.vertical, 4)
+                }
+
+                VStack(spacing: 6) {
+                    Text(L10n.f("reconnect.title", viewModel.reconnectingHostTitle))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(OpenUUTheme.textPrimary)
+                        .multilineTextAlignment(.center)
+
+                    let detail: String = {
+                        if let err = viewModel.reconnectErrorText, !err.isEmpty {
+                            return err
+                        }
+                        if elapsed > 0 {
+                            return L10n.f("reconnect.elapsed", elapsed)
+                        }
+                        return viewModel.statusMessage
+                    }()
+
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(isAuthError ? OpenUUTheme.warning : OpenUUTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    if isAuthError || viewModel.reconnectErrorText != nil || elapsed >= 6 {
+                        Button {
+                            viewModel.retryReconnectNow()
+                        } label: {
+                            Text(L10n.t("reconnect.retry_now"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Color.black)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(OpenUUTheme.primaryCTA, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        viewModel.disconnect()
+                    } label: {
+                        Text(L10n.t("reconnect.back_home"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(OpenUUTheme.textSecondary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(OpenUUTheme.surface, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(OpenUUTheme.hairline, lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 22)
+            .frame(maxWidth: 330)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(OpenUUTheme.elevated.opacity(0.96))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(OpenUUTheme.popoverBorder.opacity(0.75), lineWidth: 0.75)
+                    )
+            )
+            .shadow(color: .black.opacity(0.55), radius: 22, y: 8)
+            .padding(.horizontal, 20)
+        }
+        .onReceive(tickTimer) { tick in
+            now = tick
+        }
     }
 }
