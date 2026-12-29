@@ -800,6 +800,12 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         autoReconnectTask = nil
         autoReconnectAttempt = 0
         pendingReconnectOnScreenWake = false
+        if phase.isConnected || hasActiveRemoteSession || !knownWindows.isEmpty || !activeDockKeys.isEmpty {
+            bridge.disconnect()
+            cleanupSessionWindows()
+        }
+        hasActiveRemoteSession = false
+        resumeBundleIDsOnReconnect.removeAll()
         isEphemeral = ephemeral ?? noTrust
         persistPasswordOnConnect = persistPassword ?? (!noTrust && !trimmedPassword.isEmpty)
         lastConnectPassword = trimmedPassword

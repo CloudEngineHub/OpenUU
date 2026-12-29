@@ -4,6 +4,48 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.13.1-exp.3] - 2026-12-28 (Beta Pre-release)
+
+### English
+
+**Streamlined mobile remote input to pure direct pass-through (removing the `Floating Box / Direct` mode bar in favor of a compact `Shortcuts` pill), fixed false `I`-beam cursor detection & unwanted keyboard wakeup in mobile Trackpad (`Pointer`) mode, and cleared previously selected windows / Full Desktop on disconnect and reconnect.**
+
+#### 1. Pure Direct Pass-Through Mobile IME & Compact `Shortcuts` Pill (Android & iOS)
+- **Unified Direct Pass-Through Input (`RemoteWorkspaceView`, `RemoteWorkspaceViews`).** Removed the `Floating Box / Direct` staging draft bar so opening the keyboard immediately streams characters, Chinese IME phrases, voice dictation, `Backspace`, and `Return` directly to the remote host with zero extra UI chrome.
+- **Compact Floating `Shortcuts` Pill.** Added a minimal bottom-right floating pill (`⌨️ Shortcuts ^ | ⌄`) hovering above the system soft keyboard for one-tap expansion of the virtual shortcut panel (`Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / Arrows / F1–F12`) or dismissing the soft keyboard without disturbing remote focus.
+
+#### 2. Fixed False `I`-Beam Detection & Unwanted Keyboard Popup in Trackpad (`Pointer`) Mode
+- **Full Desktop Cursor Warping & Post-Click Settlement (`InputInjector.swift`, `InputInjector.cs`).** Fixed macOS and Windows Full Desktop mouse injection to warp the host cursor to the target click coordinates before dispatching clicks (and restore it cleanly afterward in `SilentMode`), eliminating stale `ibeam` readings when the host cursor had previously been parked inside a text field. Replaced `0 ms` pre-settle cursor sampling with settled `+50 ms` / `+105–110 ms` post-click sampling and a `75 ms` mobile client confirmation window.
+- **Pixel-Accurate `I`-Beam Glyph Classification (macOS Host).** Replaced the `sz.height >= sz.width` hotspot fallback in `classifySystemCursor()` (which misclassified square centered-hotspot cursors such as `openHand`, `closedHand`, `crosshair`, and custom Electron cursors as `ibeam`) with a `32×32` alpha-rasterized slender-stem check (`isSlenderIBeamGlyph`).
+
+#### 3. Clean Window Reset on Disconnect & Reconnect (No Stale Full Desktop with Zero Frames)
+- **Session Window Cleanup (`OpenUUViewModel`, `MobileSessionViewModel`, `RemotePeerSession`).** Disconnecting or starting a new connection (including reconnecting to the same host) now unconditionally clears `selectedWindowId`, `remoteWindows`, `normalWindows`, `resumeBundleId`, and `pendingFullDesktopSelect`, returning cleanly to the App Launcher instead of reopening a stale previous window or Full Desktop (`0x7FFF_FF00`) without an active video stream.
+
+#### 4. Includes All `v0.13.1-exp.1` & `v0.13.1-exp.2` Updates
+- **Tablet External Keyboard Chinese IME Fix (Android & iPadOS).** `Space` candidate selection, `Backspace` Pinyin deletion, and multi-word partial composition commits work natively across third-party and system Chinese IMEs without leaking raw keys to the remote host.
+- **Decoupled Virtual Shortcut Drawer & Smart Canvas Lift ([#106](https://github.com/onekb/OpenUU/issues/106)).** Opening the keyboard never squashes the remote video aspect ratio and lifts the canvas smoothly only when the tapped target would be occluded.
+- **5-Minute Background / Screen-Off Keep-Alive & Auto-Reconnect.** Maintains active sessions for up to 5 minutes in the background or screen-off before auto-suspending.
+
+### 简体中文
+
+**移动端统一改为无浮动框纯直通输入（移除「浮动框 / 直通」切换条，精简为右下角轻量「快捷键」胶囊），修复手机端指针模式下点击普通区域误判为 `I` 指针唤醒输入法的问题，并在断开连接及重新连接时自动清理上次选中的窗口/整个桌面。**
+
+#### 1. 移动端纯直通输入与右下角轻量「快捷键」胶囊（Android & iOS）
+- **默认纯直通输入，移除浮动框与模式提示（`RemoteWorkspaceView`、`RemoteWorkspaceViews`）。** 移除原悬浮草稿输入框及「浮动框 / 直通」UI 状态条，呼出系统软键盘后文字、中文输入法词组、语音听写、退格 `⌫` 与回车 `⏎` 直接实时透传至被控端，界面更清爽无遮挡。
+- **右下角悬浮「快捷键」胶囊。** 软键盘弹出且未展开功能键面板时，在软键盘右上方仅保留小巧的 `⌨️ 快捷键 ^ | ⌄` 悬浮胶囊，一键展开 `Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / 方向键 / F1–F12` 快捷面板或收起软键盘。
+
+#### 2. 修复手机端「指针」模式下点击普通区域误识别为 `I` 指针弹出输入法
+- **全桌面模式补齐光标瞬移定位与点击后稳定采样（`InputInjector.swift`、`InputInjector.cs`）。** 修复 macOS 与 Windows 全桌面模式下点击时未将物理光标瞬移至目标坐标、导致误采样旧输入框驻留 `ibeam` 光标的问题（静音模式下点击完成后自动归位）；移除 `mouseDown` / `mouseUp` `0ms` 抢跑采样，改为点击释放后 `+50ms` / `+105–110ms` 稳定采样，并在手机端增加 `75ms` 确认防抖，彻底消除瞬态旧 `ibeam` 误唤醒键盘。
+- **macOS 像素级细长 `I` 形光标识别。** 将 `classifySystemCursor()` 中原本会把方形居中热点光标（抓手 `open_hand`/`closed_hand`、十字 `crosshair` 及 Electron 自定义光标）误判为 `ibeam` 的宽高启发式逻辑，替换为 `32×32` 像素轮廓细长竖杆校验（`isSlenderIBeamGlyph`）。
+
+#### 3. 断连与重连自动清理上次选中的窗口（修复重连直接打开“整个桌面”无视频帧）
+- **彻底重置历史窗口选择状态（`OpenUUViewModel`、`MobileSessionViewModel`、`RemotePeerSession`）。** 每次断开连接、后台超时暂挂或再次向同一台设备发起连接时，统一清空 `selectedWindowId`、`remoteWindows`、`normalWindows`、`resumeBundleId` 与 `pendingFullDesktopSelect`，下次连接后干净进入应用选择列表，不再残留打开无视频帧的上次“整个桌面”或旧窗口。
+
+#### 4. 包含 `v0.13.1-exp.1` 与 `v0.13.1-exp.2` 全部更新
+- **平板外接实体键盘中文输入法修复（Android & iPadOS）。** 空格选字、退格删拼音与长句分段选词不再误透传到被控端。
+- **虚拟快捷键抽屉解耦与防遮挡智能上移（[#106](https://github.com/onekb/OpenUU/issues/106)）。** 呼出软键盘不挤压远端画面比例，仅在底部目标被遮挡时平滑上移画布。
+- **全平台切后台 / 息屏 5 分钟临时保活与自动重连。** 切后台或息屏保持连接最多 5 分钟，超时自动节能暂挂。
+
 ## [v0.13.1-exp.2] - 2026-12-28 (Beta Pre-release)
 
 ### English

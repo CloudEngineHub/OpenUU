@@ -865,6 +865,13 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         CancelAutoReconnect();
         _autoReconnectAttempt = 0;
         _pendingReconnectOnScreenWake = false;
+        if (IsConnected || HasActiveSession || _proxyWindows.Count > 0 || _knownWindows.Count > 0)
+        {
+            Bridge.Disconnect();
+            CleanupSessionWindows();
+        }
+        HasActiveSession = false;
+        _resumeBundleIdsOnReconnect.Clear();
         IsEphemeral = ephemeral ?? noTrust;
         PersistPasswordOnConnect = persistPassword ?? (!noTrust && !string.IsNullOrEmpty(trimmedPassword));
         LastConnectPassword = trimmedPassword;

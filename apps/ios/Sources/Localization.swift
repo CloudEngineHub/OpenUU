@@ -958,11 +958,7 @@ enum L10n {
         "kbd.forward": Entry(zhHans: "前进", zhHant: "下一頁", en: "Forward"),
         "kbd.redo": Entry(zhHans: "重做", zhHant: "重做", en: "Redo"),
         "kbd.quit_app": Entry(zhHans: "退出应用", zhHant: "結束應用", en: "Quit"),
-        "kbd.float_placeholder": Entry(zhHans: "输入或语音转文字，点发送上屏…", zhHant: "輸入或語音轉文字，點發送上屏…", en: "Type or dictate to send…"),
-        "kbd.float_direct_hint": Entry(zhHans: "实时直通远端（退格/回车直达）", zhHant: "即時直通遠端（退格/Enter直達）", en: "Live direct input to remote"),
-        "kbd.mode_box": Entry(zhHans: "浮动框", zhHant: "浮動框", en: "Box"),
-        "kbd.mode_direct": Entry(zhHans: "直通", zhHant: "直通", en: "Direct"),
-        "kbd.send_btn": Entry(zhHans: "发送", zhHant: "發送", en: "Send"),
+        "kbd.shortcuts_pill": Entry(zhHans: "快捷键", zhHant: "快捷鍵", en: "Shortcuts"),
         "kbd.a11y_toggle_aux": Entry(zhHans: "展开或收起虚拟快捷键", zhHant: "展開或收起虛擬快捷鍵", en: "Toggle shortcut keys panel"),
         "ws.toggle_auto_ime": Entry(zhHans: "点击输入框自动弹出输入法", zhHant: "點擊輸入框自動彈出輸入法", en: "Auto-open keyboard on text fields"),
 

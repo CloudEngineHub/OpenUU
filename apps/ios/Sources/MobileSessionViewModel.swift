@@ -496,11 +496,6 @@ final class MobileSessionViewModel: ObservableObject {
             UserDefaults.standard.set(autoImeOnIBeam, forKey: "openuu.ios.autoImeOnIBeam")
         }
     }
-    @Published var floatingImeDirectMode: Bool = UserDefaults.standard.object(forKey: "openuu.ios.floatingImeDirectMode") as? Bool ?? false {
-        didSet {
-            UserDefaults.standard.set(floatingImeDirectMode, forKey: "openuu.ios.floatingImeDirectMode")
-        }
-    }
     @Published var stickyModifiers: UInt32 = 0
     @Published var videoTelemetry: VideoStreamTelemetry = .empty
     @Published var notificationBanner: RemoteNotificationBanner?
@@ -802,29 +797,6 @@ final class MobileSessionViewModel: ObservableObject {
         }
     }
 
-    private func captureResumeWindowTarget() {
-        if pendingFullDesktopSelect || selectedWindowID == OpenUUConstants.fullDesktopWindowID {
-            resumeBundleID = OpenUUConstants.fullDesktopBundleID
-            resumeAppName = L10n.t("ws.full_desktop_title")
-            return
-        }
-        if selectedWindowID != 0 {
-            if let matchedApp = remoteApps.first(where: { app in
-                app.windows.contains(where: { $0.window_id == selectedWindowID })
-            }) {
-                resumeBundleID = matchedApp.bundle_id
-                resumeAppName = matchedApp.name
-            } else if let win = remoteWindows.first(where: { $0.window_id == selectedWindowID }),
-                      let matchedByTitle = remoteApps.first(where: { !$0.name.isEmpty && win.title.contains($0.name) }) {
-                resumeBundleID = matchedByTitle.bundle_id
-                resumeAppName = matchedByTitle.name
-            }
-        } else if userPausedAtLauncherBox.value {
-            resumeBundleID = nil
-            resumeAppName = ""
-        }
-    }
-
     private func handleAppDidEnterBackground() {
         guard !isAppInBackground else { return }
         isAppInBackground = true
@@ -834,7 +806,6 @@ final class MobileSessionViewModel: ObservableObject {
         autoReconnectTask = nil
 
         guard hasActiveRemoteSession else { return }
-        captureResumeWindowTarget()
 
         if phase.isConnected || phase.isConnecting {
             backgroundEnteredAt = Date()
@@ -852,7 +823,6 @@ final class MobileSessionViewModel: ObservableObject {
     }
 
     private func suspendSessionAfterBackgroundTimeout() {
-        captureResumeWindowTarget()
         isSuspendingForBackground = true
         bridge.disconnect()
         prepareWorkspaceForReconnect(status: L10n.t("reconnect.suspended"))
@@ -897,8 +867,17 @@ final class MobileSessionViewModel: ObservableObject {
 
     private func prepareWorkspaceForReconnect(status: String) {
         audioPlayer.stop()
+        activeWindowIDBox.value = 0
+        clearWindowTrackingState()
         releaseAllPopoverRenderers()
+        selectedWindowID = 0
+        remoteWindows = []
+        normalWindows = []
         activePopovers = []
+        resumeBundleID = nil
+        resumeAppName = ""
+        showAppLauncher = true
+        cursorKind = "arrow"
         gestureFeedbackBadge = nil
         linkBadge = L10n.t("vm.handshaking")
         linkRttMs = 0
@@ -907,7 +886,9 @@ final class MobileSessionViewModel: ObservableObject {
         lastSentViewportKey = ""
         lastSentStreamQuality = nil
         stickyModifiers = 0
+        videoTelemetry = .empty
         videoRenderer.setWanJitterMode(false)
+        videoRenderer.resetStream(resetDecodedCounter: true)
         isReconnectingInWorkspace = true
         statusMessage = status
     }
@@ -1012,14 +993,16 @@ final class MobileSessionViewModel: ObservableObject {
         pendingReconnectOnForeground = false
         autoReconnectAttempt = 0
         reconnectErrorText = nil
-        if cleanTarget != lastConnectedTarget {
-            hasActiveRemoteSession = false
-            isReconnectingInWorkspace = false
-            savedHostDisplayName = ""
-            resumeBundleID = nil
-            resumeAppName = ""
+        if phase.isConnected || phase.isConnecting || hasActiveRemoteSession {
+            bridge.disconnect()
         }
-        clearWindowTrackingState()
+        hasActiveRemoteSession = false
+        isReconnectingInWorkspace = false
+        savedHostDisplayName = ""
+        resumeBundleID = nil
+        resumeAppName = ""
+        resetSessionState()
+        videoRenderer.flushAndRemoveImage()
         lastConnectWasAuthRejected = false
         lastConnectedTarget = cleanTarget
         lastConnectedPort = port
@@ -1055,14 +1038,16 @@ final class MobileSessionViewModel: ObservableObject {
         pendingReconnectOnForeground = false
         autoReconnectAttempt = 0
         reconnectErrorText = nil
-        if cleanIP != lastConnectedTarget {
-            hasActiveRemoteSession = false
-            isReconnectingInWorkspace = false
-            savedHostDisplayName = ""
-            resumeBundleID = nil
-            resumeAppName = ""
+        if phase.isConnected || phase.isConnecting || hasActiveRemoteSession {
+            bridge.disconnect()
         }
-        clearWindowTrackingState()
+        hasActiveRemoteSession = false
+        isReconnectingInWorkspace = false
+        savedHostDisplayName = ""
+        resumeBundleID = nil
+        resumeAppName = ""
+        resetSessionState()
+        videoRenderer.flushAndRemoveImage()
         lastConnectWasAuthRejected = false
         lastConnectedTarget = cleanIP
         lastConnectedPort = port
@@ -2382,7 +2367,6 @@ final class MobileSessionViewModel: ObservableObject {
                 writeE2ELog("E2E_DISCONNECTED raw=\(msg)")
             }
             if hasActiveRemoteSession {
-                captureResumeWindowTarget()
                 prepareWorkspaceForReconnect(status: localized)
                 phase = .connecting(L10n.f("reconnect.title", reconnectingHostTitle))
                 if isAppInBackground || isSuspendingForBackground {

@@ -361,11 +361,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     )
     val autoImeOnIBeam: StateFlow<Boolean> = _autoImeOnIBeam.asStateFlow()
 
-    private val _floatingImeDirectMode = MutableStateFlow(
-        audioPrefs.getBoolean("floating_ime_direct_mode", false)
-    )
-    val floatingImeDirectMode: StateFlow<Boolean> = _floatingImeDirectMode.asStateFlow()
-
     private val _stickyModifiers = MutableStateFlow(0)
     val stickyModifiers: StateFlow<Int> = _stickyModifiers.asStateFlow()
 
@@ -992,29 +987,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
-    private fun captureResumeWindowTarget() {
-        if (pendingFullDesktopSelect || _selectedWindowId.value == OpenUUConstants.FULL_DESKTOP_WINDOW_ID) {
-            resumeBundleId = OpenUUConstants.FULL_DESKTOP_BUNDLE_ID
-            resumeAppName = L10n.t("device.full_desktop")
-            return
-        }
-        val curWin = _selectedWindowId.value
-        if (curWin != 0) {
-            val matchedApp = _remoteApps.value.firstOrNull { app ->
-                app.windows.any { it.windowId == curWin }
-            } ?: _remoteWindows.value.firstOrNull { it.windowId == curWin }?.let { win ->
-                _remoteApps.value.firstOrNull { it.name.isNotBlank() && win.title.contains(it.name) }
-            }
-            if (matchedApp != null) {
-                resumeBundleId = matchedApp.bundleId
-                resumeAppName = matchedApp.name
-            }
-        } else if (userPausedAtLauncher) {
-            resumeBundleId = null
-            resumeAppName = ""
-        }
-    }
-
     fun onControllerBackgrounded() {
         if (isAppInBackground) return
         isAppInBackground = true
@@ -1022,7 +994,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         autoReconnectJob = null
 
         if (!_hasActiveRemoteSession.value) return
-        captureResumeWindowTarget()
 
         val phase = _connectionPhase.value
         if (phase.isConnected || phase.isConnecting) {
@@ -1043,7 +1014,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     private fun suspendSessionAfterBackgroundTimeout() {
-        captureResumeWindowTarget()
         isSuspendingForBackground = true
         if (runtimeHandle != 0L) {
             OpenUUNativeBridge.nativeDisconnect(runtimeHandle)
@@ -1091,10 +1061,17 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private fun prepareWorkspaceForReconnect(status: String) {
         audioPlayer.stop()
-        routeOptimization.reset()
+        resetMainStream(0)
+        clearConnectionTracking()
         releaseAllPopoverDecoders()
+        resumeBundleId = null
+        resumeAppName = ""
+        _remoteWindows.value = emptyList()
+        _normalWindows.value = emptyList()
         _activePopovers.value = emptyList()
         _popoverReadyIds.value = emptySet()
+        _showAppLauncher.value = true
+        _cursorKind.value = "arrow"
         _linkMode.value = ""
         linkTransport = ""
         _linkRttMs.value = 0
@@ -1172,19 +1149,20 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         autoReconnectAttempt = 0
         _reconnectErrorText.value = null
         _reconnectAuthRejected.value = false
-        if (cleanTarget != lastConnectedTarget) {
-            _hasActiveRemoteSession.value = false
-            _isReconnectingInWorkspace.value = false
-            savedHostDisplayName = ""
-            resumeBundleId = null
-            resumeAppName = ""
+        if (_connectionPhase.value.isConnected || _connectionPhase.value.isConnecting || _hasActiveRemoteSession.value) {
+            OpenUUNativeBridge.nativeDisconnect(runtimeHandle)
         }
+        _hasActiveRemoteSession.value = false
+        _isReconnectingInWorkspace.value = false
+        savedHostDisplayName = ""
+        resumeBundleId = null
+        resumeAppName = ""
+        resetSessionState()
         lastConnectedTarget = cleanTarget
         lastConnectedPort = defaultPort
         lastConnectedPin = pin.trim()
         lastConnectIsDirect = false
         updateReconnectingHostLabel()
-        clearConnectionTracking()
         _connectingStartedElapsedMs.value = SystemClock.elapsedRealtime()
         val msg = L10n.t("vm.connecting_to", cleanTarget)
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
@@ -1212,19 +1190,20 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         autoReconnectAttempt = 0
         _reconnectErrorText.value = null
         _reconnectAuthRejected.value = false
-        if (cleanIp != lastConnectedTarget) {
-            _hasActiveRemoteSession.value = false
-            _isReconnectingInWorkspace.value = false
-            savedHostDisplayName = ""
-            resumeBundleId = null
-            resumeAppName = ""
+        if (_connectionPhase.value.isConnected || _connectionPhase.value.isConnecting || _hasActiveRemoteSession.value) {
+            OpenUUNativeBridge.nativeDisconnect(runtimeHandle)
         }
+        _hasActiveRemoteSession.value = false
+        _isReconnectingInWorkspace.value = false
+        savedHostDisplayName = ""
+        resumeBundleId = null
+        resumeAppName = ""
+        resetSessionState()
         lastConnectedTarget = cleanIp
         lastConnectedPort = port
         lastConnectedPin = pin.trim()
         lastConnectIsDirect = true
         updateReconnectingHostLabel()
-        clearConnectionTracking()
         _connectingStartedElapsedMs.value = SystemClock.elapsedRealtime()
         val msg = L10n.t("vm.connecting_to", "$cleanIp:$port")
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
@@ -1858,12 +1837,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         val next = !_autoImeOnIBeam.value
         _autoImeOnIBeam.value = next
         audioPrefs.edit().putBoolean("auto_ime_on_ibeam", next).apply()
-    }
-
-    fun toggleFloatingImeDirectMode() {
-        val next = !_floatingImeDirectMode.value
-        _floatingImeDirectMode.value = next
-        audioPrefs.edit().putBoolean("floating_ime_direct_mode", next).apply()
     }
 
     fun setDisconnectGracePreset(preset: MobileDisconnectGracePreset) {
@@ -3023,7 +2996,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                 msg.contains("disconnected") -> {
                     _connectingStartedElapsedMs.value = 0L
                     if (_hasActiveRemoteSession.value) {
-                        captureResumeWindowTarget()
                         prepareWorkspaceForReconnect(localizedMsg)
                         updateReconnectingHostLabel()
                         _connectionPhase.value = ConnectionPhase.Connecting(

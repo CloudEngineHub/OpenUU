@@ -277,19 +277,17 @@ fun RemoteWorkspaceView(
     val cursorKind by viewModel.cursorKind.collectAsState()
     val cursorUpdateSeq by viewModel.cursorUpdateSeq.collectAsState()
     val autoImeOnIBeam by viewModel.autoImeOnIBeam.collectAsState()
-    val floatingImeDirectMode by viewModel.floatingImeDirectMode.collectAsState()
     val stickyModifiers by viewModel.stickyModifiers.collectAsState()
     val videoTelemetry by viewModel.videoTelemetry.collectAsState()
 
     val hostName = (connectionPhase as? ConnectionPhase.Connected)?.hostName ?: "Mac"
-    var showFloatingInputBar by remember { mutableStateOf(false) }
     var showAuxKeyPanel by remember { mutableStateOf(false) }
-    var floatingDraftText by rememberSaveable { mutableStateOf("") }
-    var floatingOverlayHeightPx by remember { mutableStateOf(0) }
+    var auxOverlayHeightPx by remember { mutableStateOf(0) }
     var lastTapFocusNormY by remember(selectedWindowId) { mutableStateOf<Float?>(null) }
     var pendingAutoImeTapAtMs by remember(selectedWindowId) { mutableLongStateOf(0L) }
     var pendingAutoImeTapPreKind by remember(selectedWindowId) { mutableStateOf("arrow") }
     var pendingAutoImeTapSeq by remember(selectedWindowId) { mutableLongStateOf(0L) }
+    var pendingAutoImeConfirmSeq by remember(selectedWindowId) { mutableLongStateOf(0L) }
     var imeSoftKeyboardRequested by remember { mutableStateOf(false) }
     var imeRequestSeq by remember { mutableLongStateOf(0L) }
     var hardwareFocusRequestSeq by remember { mutableLongStateOf(0L) }
@@ -311,39 +309,33 @@ fun RemoteWorkspaceView(
     val rawImeBottomPx = WindowInsets.ime.getBottom(density)
     val rawNavBottomPx = WindowInsets.navigationBars.getBottom(density)
     val isSystemImeVisible = rawImeBottomPx > 0
-    val isKeyboardUiActive = showFloatingInputBar ||
-        showAuxKeyPanel ||
-        imeSoftKeyboardRequested ||
-        (!hasHardwareKeyboard && isSystemImeVisible)
+    val isSoftImeActive = imeSoftKeyboardRequested || (!hasHardwareKeyboard && isSystemImeVisible)
+    val isKeyboardUiActive = showAuxKeyPanel || isSoftImeActive
     var sawImeVisibleForRequest by remember { mutableStateOf(false) }
     LaunchedEffect(isSystemImeVisible, imeRequestSeq) {
         if (isSystemImeVisible) {
             sawImeVisibleForRequest = true
         } else if (sawImeVisibleForRequest && imeSoftKeyboardRequested) {
             // User dismissed system IME via system Back or keyboard's hide chevron:
-            // keep any open auxiliary shortcut panel untouched, or hide the floating input bar cleanly.
+            // keep any open auxiliary shortcut panel untouched.
             sawImeVisibleForRequest = false
             imeSoftKeyboardRequested = false
             imeComposingPreview = ""
-            if (!showAuxKeyPanel) {
-                showFloatingInputBar = false
-            }
         }
     }
     LaunchedEffect(selectedWindowId) {
         if (selectedWindowId == 0) {
-            showFloatingInputBar = false
             showAuxKeyPanel = false
-            floatingOverlayHeightPx = 0
+            auxOverlayHeightPx = 0
             imeSoftKeyboardRequested = false
             sawImeVisibleForRequest = false
             imeComposingPreview = ""
             pendingAutoImeTapAtMs = 0L
+            pendingAutoImeConfirmSeq = 0L
         }
     }
 
-    val openFloatingInputAndIme: () -> Unit = {
-        showFloatingInputBar = true
+    val openDirectIme: () -> Unit = {
         if (!(isSystemImeVisible && imeSoftKeyboardRequested)) {
             sawImeVisibleForRequest = false
             imeSoftKeyboardRequested = true
@@ -354,13 +346,16 @@ fun RemoteWorkspaceView(
         imeSoftKeyboardRequested = false
         sawImeVisibleForRequest = false
         imeComposingPreview = ""
-        showFloatingInputBar = false
         showAuxKeyPanel = false
-        floatingOverlayHeightPx = 0
+        auxOverlayHeightPx = 0
     }
     val toggleKeyboardDockAndIme: () -> Unit = {
         if (!isKeyboardUiActive) {
-            openFloatingInputAndIme()
+            if (hasHardwareKeyboard) {
+                showAuxKeyPanel = true
+            } else {
+                openDirectIme()
+            }
         } else {
             closeAllKeyboardOverlays()
         }
@@ -370,33 +365,54 @@ fun RemoteWorkspaceView(
             imeSoftKeyboardRequested = false
             sawImeVisibleForRequest = false
             imeComposingPreview = ""
-            if (!showAuxKeyPanel) {
-                showFloatingInputBar = false
-            }
         } else {
-            showFloatingInputBar = true
-            sawImeVisibleForRequest = false
-            imeSoftKeyboardRequested = true
-            imeRequestSeq++
+            openDirectIme()
         }
     }
 
-    // Auto-open Floating Input Box when a single tap lands on a remote text input (I-beam cursor)
+    // Auto-open system IME directly when a single tap lands on a remote text input (I-beam cursor)
     LaunchedEffect(cursorUpdateSeq) {
-        if (cursorUpdateSeq > 0L && pendingAutoImeTapAtMs > 0L) {
-            val elapsed = System.currentTimeMillis() - pendingAutoImeTapAtMs
-            if (!autoImeOnIBeam || hasHardwareKeyboard || selectedWindowId == 0 || isModalOverlayOpen || remotePeerOs == "android") {
-                pendingAutoImeTapAtMs = 0L
-                return@LaunchedEffect
+        if (cursorUpdateSeq > 0L) {
+            // Cancel any pending 75ms I-beam confirmation immediately if a non-text cursor update arrives.
+            if (pendingAutoImeConfirmSeq > 0L && !isRemoteTextInputCursor(cursorKind)) {
+                pendingAutoImeConfirmSeq = 0L
             }
-            when (evaluateAutoImeCursorReceipt(cursorKind, elapsed)) {
-                "OPEN" -> {
+            if (pendingAutoImeTapAtMs > 0L) {
+                val elapsed = System.currentTimeMillis() - pendingAutoImeTapAtMs
+                if (!autoImeOnIBeam || hasHardwareKeyboard || selectedWindowId == 0 || isModalOverlayOpen || remotePeerOs == "android") {
                     pendingAutoImeTapAtMs = 0L
-                    openFloatingInputAndIme()
+                    pendingAutoImeConfirmSeq = 0L
+                    return@LaunchedEffect
                 }
-                "CANCEL" -> {
-                    pendingAutoImeTapAtMs = 0L
+                when (evaluateAutoImeCursorReceipt(cursorKind, elapsed)) {
+                    "OPEN" -> {
+                        pendingAutoImeTapAtMs = 0L
+                        pendingAutoImeConfirmSeq++
+                    }
+                    "CANCEL" -> {
+                        pendingAutoImeTapAtMs = 0L
+                        pendingAutoImeConfirmSeq = 0L
+                    }
                 }
+            }
+        }
+    }
+    LaunchedEffect(pendingAutoImeConfirmSeq) {
+        val seq = pendingAutoImeConfirmSeq
+        if (seq > 0L) {
+            delay(75L)
+            if (pendingAutoImeConfirmSeq == seq &&
+                isRemoteTextInputCursor(cursorKind) &&
+                autoImeOnIBeam &&
+                !hasHardwareKeyboard &&
+                selectedWindowId != 0 &&
+                !isModalOverlayOpen &&
+                remotePeerOs != "android"
+            ) {
+                pendingAutoImeConfirmSeq = 0L
+                openDirectIme()
+            } else if (pendingAutoImeConfirmSeq == seq) {
+                pendingAutoImeConfirmSeq = 0L
             }
         }
     }
@@ -416,7 +432,7 @@ fun RemoteWorkspaceView(
                 remotePeerOs != "android"
             ) {
                 pendingAutoImeTapAtMs = 0L
-                openFloatingInputAndIme()
+                openDirectIme()
             }
         }
     }
@@ -510,11 +526,8 @@ fun RemoteWorkspaceView(
                 imeSoftKeyboardRequested = false
                 sawImeVisibleForRequest = false
                 imeComposingPreview = ""
-                if (!showAuxKeyPanel) {
-                    showFloatingInputBar = false
-                }
             }
-            selectedWindowId != 0 && (showAuxKeyPanel || showFloatingInputBar) -> closeAllKeyboardOverlays()
+            selectedWindowId != 0 && showAuxKeyPanel -> closeAllKeyboardOverlays()
             selectedWindowId != 0 && activePopovers.isNotEmpty() -> {
                 viewModel.dismissActivePopoversViaEsc()
                 showGestureToast(L10n.t("ws.toast_close_ctx"))
@@ -545,8 +558,9 @@ fun RemoteWorkspaceView(
     val showPortraitBottomDock = selectedWindowId != 0 && dockTabStrip && !isWideWorkspaceBar
     val bottomDockHeightPx = if (showPortraitBottomDock) with(density) { 44.dp.toPx() } else 0f
     val imeOverRootBottomPx = (rawImeBottomPx - if (isImmersiveFullscreen) 0 else rawNavBottomPx).coerceAtLeast(0)
+    val effectiveAuxHeightPx = if (showAuxKeyPanel) auxOverlayHeightPx else 0
     val canvasBottomOccludedPx = if (isKeyboardUiActive || isSystemImeVisible) {
-        (imeOverRootBottomPx + floatingOverlayHeightPx - bottomDockHeightPx).coerceAtLeast(0f)
+        (imeOverRootBottomPx + effectiveAuxHeightPx - bottomDockHeightPx).coerceAtLeast(0f)
     } else {
         0f
     }
@@ -689,6 +703,7 @@ fun RemoteWorkspaceView(
                                 hardwareFocusRequestSeq++
                             }
                             if (autoImeOnIBeam && !hasHardwareKeyboard && remotePeerOs != "android") {
+                                pendingAutoImeConfirmSeq = 0L
                                 pendingAutoImeTapAtMs = System.currentTimeMillis()
                                 pendingAutoImeTapPreKind = cursorKind
                                 pendingAutoImeTapSeq++
@@ -696,16 +711,16 @@ fun RemoteWorkspaceView(
                         },
                         onCancelPendingTap = {
                             pendingAutoImeTapAtMs = 0L
+                            pendingAutoImeConfirmSeq = 0L
                         }
                     )
                 }
 
-                val useVisibleFloatingField = showFloatingInputBar && !floatingImeDirectMode && imeSoftKeyboardRequested
                 if (selectedWindowId != 0) {
                     DirectRemoteImeHost(
-                        imeRequested = imeSoftKeyboardRequested && floatingImeDirectMode,
+                        imeRequested = imeSoftKeyboardRequested,
                         imeRequestSeq = imeRequestSeq,
-                        hardwareCaptureActive = hardwareCaptureActive && !useVisibleFloatingField,
+                        hardwareCaptureActive = hardwareCaptureActive,
                         hardwareFocusRequestSeq = hardwareFocusRequestSeq,
                         isMacHost = isRemoteMacHost(remotePeerOs),
                         onCommitText = { text -> viewModel.handleDirectImeInput(text) },
@@ -946,33 +961,28 @@ fun RemoteWorkspaceView(
             }
         }
 
-        // Floating Input Box & Decoupled Virtual Shortcut Overlay (hovers above system IME without squashing video)
-        val showFloatingSection = selectedWindowId != 0 && (showFloatingInputBar || showAuxKeyPanel)
+        // Decoupled Virtual Shortcut Overlay & Compact Bottom-Right Shortcuts Trigger (hovers above system IME without squashing video)
+        val showCornerShortcutPill = selectedWindowId != 0 && !showAuxKeyPanel && (isSoftImeActive || isSystemImeVisible)
+        val showFloatingSection = selectedWindowId != 0 && (showAuxKeyPanel || showCornerShortcutPill)
         val extraBottomClearance = if (!isSystemImeVisible && !imeSoftKeyboardRequested && showPortraitBottomDock) 48.dp else 6.dp
         AnimatedVisibility(
             visible = showFloatingSection,
             enter = slideInVertically { it / 2 } + fadeIn(tween(140)),
             exit = slideOutVertically { it / 2 } + fadeOut(tween(120)),
             modifier = Modifier
-                .align(Alignment.BottomCenter)
+                .align(if (showAuxKeyPanel) Alignment.BottomCenter else Alignment.BottomEnd)
                 .then(if (isImmersiveFullscreen) Modifier.navigationBarsPadding() else Modifier)
                 .imePadding()
-                .onSizeChanged { sz ->
-                    floatingOverlayHeightPx = if (showFloatingSection) sz.height else 0
-                }
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 640.dp)
-                    .padding(start = 8.dp, end = 8.dp, bottom = extraBottomClearance),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                AnimatedVisibility(
-                    visible = showAuxKeyPanel,
-                    enter = expandVertically() + fadeIn(tween(120)),
-                    exit = shrinkVertically() + fadeOut(tween(100))
+            if (showAuxKeyPanel) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 640.dp)
+                        .padding(start = 8.dp, end = 8.dp, bottom = extraBottomClearance)
+                        .onSizeChanged { sz ->
+                            auxOverlayHeightPx = sz.height
+                        }
                 ) {
                     Surface(
                         color = Color(0xF0141419),
@@ -988,59 +998,23 @@ fun RemoteWorkspaceView(
                             onToggleModifier = { viewModel.toggleStickyModifier(it) },
                             onSendKeyTap = { code, mods, isRepeat -> viewModel.sendKeyTap(code, mods, isRepeat) },
                             onToggleIme = toggleSystemImeOnly,
-                            onCloseDock = { showAuxKeyPanel = false }
+                            onCloseDock = {
+                                showAuxKeyPanel = false
+                                auxOverlayHeightPx = 0
+                            }
                         )
                     }
                 }
-
-                if (showFloatingInputBar) {
-                    FloatingRemoteInputCapsule(
-                        draftText = floatingDraftText,
-                        onDraftTextChanged = { floatingDraftText = it },
-                        isDirectMode = floatingImeDirectMode,
-                        isImeRequested = imeSoftKeyboardRequested && !floatingImeDirectMode,
-                        imeRequestSeq = imeRequestSeq,
-                        composingPreview = imeComposingPreview,
-                        showAuxKeyPanel = showAuxKeyPanel,
-                        onRequestDirectIme = {
-                            sawImeVisibleForRequest = false
-                            imeSoftKeyboardRequested = true
-                            imeRequestSeq++
-                        },
-                        onToggleDirectMode = {
-                            if (!floatingImeDirectMode && floatingDraftText.isNotEmpty()) {
-                                viewModel.handleDirectImeInput(floatingDraftText)
-                                floatingDraftText = ""
-                            }
-                            viewModel.toggleFloatingImeDirectMode()
-                            showFloatingInputBar = true
-                            sawImeVisibleForRequest = false
-                            imeSoftKeyboardRequested = true
-                            imeRequestSeq++
-                        },
-                        onSubmitDraft = { textToSend ->
-                            if (textToSend.isNotEmpty()) {
-                                viewModel.handleDirectImeInput(textToSend)
-                            }
-                            floatingDraftText = ""
-                        },
-                        onSendBackspace = { isRepeat ->
-                            viewModel.sendKeyTap(MacKeyCodes.DELETE, null, isRepeat)
-                        },
-                        onSendReturn = {
-                            viewModel.sendKeyTap(MacKeyCodes.RETURN, null, false)
-                        },
-                        onToggleAuxPanel = {
-                            showAuxKeyPanel = !showAuxKeyPanel
-                        },
-                        onCloseBar = {
-                            imeSoftKeyboardRequested = false
-                            sawImeVisibleForRequest = false
-                            imeComposingPreview = ""
-                            showFloatingInputBar = false
-                        }
-                    )
-                }
+            } else if (showCornerShortcutPill) {
+                FloatingShortcutTriggerPill(
+                    onExpandShortcuts = { showAuxKeyPanel = true },
+                    onDismissIme = {
+                        imeSoftKeyboardRequested = false
+                        sawImeVisibleForRequest = false
+                        imeComposingPreview = ""
+                    },
+                    modifier = Modifier.padding(end = 10.dp, bottom = extraBottomClearance)
+                )
             }
         }
 
@@ -4651,271 +4625,73 @@ private fun DebugTelemetryHud(
 private const val IME_SENTINEL = "\u200B\u200B\u200B\u200B"
 
 /**
- * Invisible native EditText responder that connects directly to the system IME (Chinese Pinyin,
- * English, Emoji, Swipe, Voice) without displaying any text input box:
- * - Committed text is streamed immediately to the remote Mac.
- * - Pressing Backspace (⌫) even with no pending text deletes characters directly on the remote Mac
- *   by maintaining a 4-char zero-width-space sentinel buffer below any active IME composition.
+ * Compact bottom-right floating pill hovering above the system soft keyboard for one-tap expansion
+ * of the auxiliary shortcut panel (`Esc / Tab / ⌘ / F1–F12`) or dismissing the soft keyboard.
  */
 @Composable
-private fun FloatingRemoteInputCapsule(
-    draftText: String,
-    onDraftTextChanged: (String) -> Unit,
-    isDirectMode: Boolean,
-    isImeRequested: Boolean,
-    imeRequestSeq: Long,
-    composingPreview: String,
-    showAuxKeyPanel: Boolean,
-    onRequestDirectIme: () -> Unit,
-    onToggleDirectMode: () -> Unit,
-    onSubmitDraft: (String) -> Unit,
-    onSendBackspace: (isRepeat: Boolean) -> Unit,
-    onSendReturn: () -> Unit,
-    onToggleAuxPanel: () -> Unit,
-    onCloseBar: () -> Unit
+private fun FloatingShortcutTriggerPill(
+    onExpandShortcuts: () -> Unit,
+    onDismissIme: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val currentOnDraftChanged by rememberUpdatedState(onDraftTextChanged)
-    val currentOnSubmitDraft by rememberUpdatedState(onSubmitDraft)
-    val currentOnBackspace by rememberUpdatedState(onSendBackspace)
-    val currentOnReturn by rememberUpdatedState(onSendReturn)
-    var bufferEditTextRef by remember { mutableStateOf<FloatingBufferEditText?>(null) }
-
-    DisposableEffect(isDirectMode) {
-        onDispose {
-            bufferEditTextRef?.let { et ->
-                if (et.hasFocus()) {
-                    et.clearFocus()
-                }
-            }
-        }
-    }
-
     Surface(
-        color = Color(0xF215151B),
-        shape = RoundedCornerShape(14.dp),
+        color = Color(0xDC16161C),
+        shape = RoundedCornerShape(15.dp),
         border = BorderStroke(0.75.dp, WsPopoverBorder),
-        shadowElevation = 12.dp,
-        modifier = Modifier.fillMaxWidth()
+        shadowElevation = 8.dp,
+        modifier = modifier.height(30.dp)
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 7.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Mode switch chip: Visible Floating Box <-> Live Direct Stream
-            Surface(
-                onClick = onToggleDirectMode,
-                color = if (isDirectMode) WsActiveTabBg else WsElevatedBg,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(0.5.dp, if (isDirectMode) WsOnline.copy(alpha = 0.6f) else WsBorder),
-                modifier = Modifier.height(33.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onExpandShortcuts)
+                    .padding(start = 9.dp, end = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        Modifier
-                            .size(5.5.dp)
-                            .clip(CircleShape)
-                            .background(if (isDirectMode) WsOnline else WsTextPrimary)
-                    )
-                    Text(
-                        text = if (isDirectMode) tr("kbd.mode_direct") else tr("kbd.mode_box"),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isDirectMode) WsOnline else WsTextPrimary,
-                        maxLines = 1
-                    )
-                }
-            }
-
-            // Center field: Native editable floating input box OR direct live stream bar
-            if (!isDirectMode) {
-                val placeholderText = tr("kbd.float_placeholder")
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(Color(0xFF0E0E12))
-                        .border(0.5.dp, WsBorder, RoundedCornerShape(9.dp))
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxWidth(),
-                        factory = { ctx ->
-                            FloatingBufferEditText(ctx).apply {
-                                hint = placeholderText
-                                syncExternalText(draftText)
-                                onDraftTextChangedCallback = { currentOnDraftChanged(it) }
-                                onSubmitDraftCallback = { currentOnSubmitDraft(it) }
-                                onEmptyBackspaceCallback = { rep -> currentOnBackspace(rep) }
-                                onEmptyReturnCallback = { currentOnReturn() }
-                                bufferEditTextRef = this
-                            }
-                        },
-                        update = { et ->
-                            et.hint = placeholderText
-                            et.onDraftTextChangedCallback = { currentOnDraftChanged(it) }
-                            et.onSubmitDraftCallback = { currentOnSubmitDraft(it) }
-                            et.onEmptyBackspaceCallback = { rep -> currentOnBackspace(rep) }
-                            et.onEmptyReturnCallback = { currentOnReturn() }
-                            et.syncExternalText(draftText)
-
-                            if (isImeRequested) {
-                                if (et.lastRequestedSeq != imeRequestSeq || !et.hasFocus()) {
-                                    et.lastRequestedSeq = imeRequestSeq
-                                    et.wasImeRequested = true
-                                    et.post {
-                                        if (!et.hasFocus()) {
-                                            et.requestFocus()
-                                        }
-                                        val imm = et.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                        imm?.showSoftInput(et, 0)
-                                    }
-                                }
-                            } else if (et.wasImeRequested) {
-                                et.wasImeRequested = false
-                                et.post {
-                                    val imm = et.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                    imm?.hideSoftInputFromWindow(et.windowToken, 0)
-                                    et.clearFocus()
-                                }
-                            }
-                        }
-                    )
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(33.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(Color(0xFF0E0E12))
-                        .border(0.5.dp, WsBorder, RoundedCornerShape(9.dp))
-                        .clickable(onClick = onRequestDirectIme)
-                        .padding(horizontal = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (composingPreview.isNotBlank()) {
-                            tr("kbd.composing", composingPreview)
-                        } else {
-                            tr("kbd.float_direct_hint")
-                        },
-                        fontSize = 12.sp,
-                        color = if (composingPreview.isNotBlank()) WsOnline else WsTextMuted,
-                        fontFamily = if (composingPreview.isNotBlank()) FontFamily.Monospace else FontFamily.Default,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            // Right quick action cluster
-            if (!isDirectMode && draftText.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(WsElevatedBg)
-                        .clickable {
-                            bufferEditTextRef?.clearAllTextInPlace()
-                            onDraftTextChanged("")
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = tr("a11y.clear"),
-                        tint = WsTextMuted,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-                Surface(
-                    onClick = {
-                        val finalDraft = bufferEditTextRef?.commitAndTakeAllText() ?: draftText
-                        onSubmitDraft(finalDraft)
-                    },
+                Icon(
+                    imageVector = Icons.Rounded.Keyboard,
+                    contentDescription = tr("kbd.a11y_toggle_aux"),
+                    tint = WsTextPrimary,
+                    modifier = Modifier.size(13.5.dp)
+                )
+                Text(
+                    text = tr("kbd.shortcuts_pill"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
                     color = WsTextPrimary,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(33.dp)
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = tr("kbd.send_btn"),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = WsBg,
-                            maxLines = 1
-                        )
-                    }
-                }
-            } else {
-                SimKeyCap(
-                    label = "⌫",
-                    repeatable = true,
-                    height = 33.dp,
-                    modifier = Modifier.width(34.dp),
-                    onTrigger = { rep -> onSendBackspace(rep) }
+                    maxLines = 1
                 )
-                SimKeyCap(
-                    label = "⏎",
-                    emphasized = true,
-                    height = 33.dp,
-                    modifier = Modifier.width(34.dp),
-                    onTrigger = { onSendReturn() }
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowUp,
+                    contentDescription = null,
+                    tint = WsTextMuted,
+                    modifier = Modifier.size(12.dp)
                 )
             }
 
-            // Secondary virtual shortcut panel toggle (decoupled from IME focus!)
-            Surface(
-                onClick = onToggleAuxPanel,
-                color = if (showAuxKeyPanel) WsTextPrimary else WsElevatedBg,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(0.5.dp, if (showAuxKeyPanel) WsTextPrimary else WsBorder),
-                modifier = Modifier.height(33.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Keyboard,
-                        contentDescription = tr("kbd.a11y_toggle_aux"),
-                        tint = if (showAuxKeyPanel) WsBg else WsTextPrimary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Icon(
-                        imageVector = if (showAuxKeyPanel) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = null,
-                        tint = if (showAuxKeyPanel) WsBg else WsTextMuted,
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-            }
-
-            // Close floating input bar & hide soft keyboard
             Box(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .clickable(onClick = onCloseBar),
+                    .width(0.5.dp)
+                    .height(14.dp)
+                    .background(WsDivider)
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onDismissIme)
+                    .padding(horizontal = 7.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.KeyboardHide,
                     contentDescription = tr("kbd.a11y_hide_ime"),
                     tint = WsTextMuted,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(14.5.dp)
                 )
             }
         }
@@ -4923,183 +4699,12 @@ private fun FloatingRemoteInputCapsule(
 }
 
 /**
- * Visible native Android EditText inside [FloatingRemoteInputCapsule] supporting full multi-word composition,
- * voice dictation sentence revision, selection editing, and direct empty-field Backspace / Return pass-through.
+ * Invisible native EditText responder that connects directly to the system IME (Chinese Pinyin,
+ * English, Emoji, Swipe, Voice) without displaying any text input box:
+ * - Committed text is streamed immediately to the remote host.
+ * - Pressing Backspace (⌫) even with no pending text deletes characters directly on the remote host
+ *   by maintaining a 4-char zero-width-space sentinel buffer below any active IME composition.
  */
-private class FloatingBufferEditText(context: Context) : EditText(context) {
-    var onDraftTextChangedCallback: ((String) -> Unit)? = null
-    var onSubmitDraftCallback: ((String) -> Unit)? = null
-    var onEmptyBackspaceCallback: ((Boolean) -> Unit)? = null
-    var onEmptyReturnCallback: (() -> Unit)? = null
-
-    var lastRequestedSeq: Long = -1L
-    var wasImeRequested: Boolean = false
-    private var suppressWatcher: Boolean = false
-
-    init {
-        background = null
-        setPadding(0, 0, 0, 0)
-        textSize = 14f
-        setTextColor(android.graphics.Color.parseColor("#F4F4F6"))
-        setHintTextColor(android.graphics.Color.parseColor("#7E7E8A"))
-        isFocusable = true
-        isFocusableInTouchMode = true
-        isSingleLine = false
-        maxLines = 3
-        inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_SEND
-
-        setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND ||
-                actionId == EditorInfo.IME_ACTION_DONE ||
-                actionId == EditorInfo.IME_ACTION_GO ||
-                actionId == EditorInfo.IME_ACTION_UNSPECIFIED
-            ) {
-                handleSendOrEmptyReturn()
-                true
-            } else {
-                false
-            }
-        }
-
-        addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (suppressWatcher) return
-                onDraftTextChangedCallback?.invoke(s?.toString().orEmpty())
-            }
-        })
-    }
-
-    private fun isComposingNow(): Boolean {
-        val s = text ?: return false
-        val cs = BaseInputConnection.getComposingSpanStart(s)
-        val ce = BaseInputConnection.getComposingSpanEnd(s)
-        return cs >= 0 && ce > cs
-    }
-
-    fun syncExternalText(externalText: String) {
-        val cur = text?.toString().orEmpty()
-        if (cur == externalText || isComposingNow()) return
-        suppressWatcher = true
-        try {
-            val editable = text
-            if (editable != null) {
-                editable.replace(0, editable.length, externalText)
-            } else {
-                setText(externalText)
-            }
-            setSelection((text?.length ?: 0).coerceAtLeast(0))
-        } finally {
-            suppressWatcher = false
-        }
-    }
-
-    fun clearAllTextInPlace() {
-        suppressWatcher = true
-        try {
-            val editable = text
-            if (editable != null) {
-                BaseInputConnection.removeComposingSpans(editable)
-                if (editable.isNotEmpty()) {
-                    editable.clear()
-                }
-            }
-        } finally {
-            suppressWatcher = false
-        }
-    }
-
-    fun commitAndTakeAllText(): String {
-        val editable = text ?: return ""
-        suppressWatcher = true
-        return try {
-            BaseInputConnection.removeComposingSpans(editable)
-            val snapshot = editable.toString()
-            if (editable.isNotEmpty()) {
-                editable.clear()
-            }
-            snapshot
-        } finally {
-            suppressWatcher = false
-        }
-    }
-
-    private fun handleSendOrEmptyReturn() {
-        val snapshot = commitAndTakeAllText()
-        onDraftTextChangedCallback?.invoke("")
-        if (snapshot.isNotEmpty()) {
-            onSubmitDraftCallback?.invoke(snapshot)
-        } else {
-            onEmptyReturnCallback?.invoke()
-        }
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!isComposingNow() && event.action == KeyEvent.ACTION_DOWN) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
-                    onEmptyBackspaceCallback?.invoke(event.repeatCount > 0)
-                    return true
-                }
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (!event.isShiftPressed) {
-                    handleSendOrEmptyReturn()
-                    return true
-                }
-            }
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-        val base = super.onCreateInputConnection(outAttrs) ?: return null
-        // Clear IME_FLAG_NO_ENTER_ACTION added by multi-line TextView so soft keyboard shows Send/Return action!
-        outAttrs.imeOptions = (outAttrs.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION.inv()) or
-            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-            EditorInfo.IME_ACTION_SEND
-        return object : InputConnectionWrapper(base, true) {
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (!isComposingNow() && text.isNullOrEmpty() && beforeLength > 0 && afterLength == 0) {
-                    onEmptyBackspaceCallback?.invoke(false)
-                    return true
-                }
-                return super.deleteSurroundingText(beforeLength, afterLength)
-            }
-
-            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-                if (!isComposingNow() && text.isNullOrEmpty() && beforeLength > 0 && afterLength == 0) {
-                    onEmptyBackspaceCallback?.invoke(false)
-                    return true
-                }
-                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
-            }
-
-            override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (!isComposingNow()) {
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
-                            if (event.action == KeyEvent.ACTION_DOWN) {
-                                onEmptyBackspaceCallback?.invoke(event.repeatCount > 0)
-                            }
-                            return true
-                        }
-                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (!event.isShiftPressed) {
-                            if (event.action == KeyEvent.ACTION_DOWN) {
-                                handleSendOrEmptyReturn()
-                            }
-                            return true
-                        }
-                    }
-                }
-                return super.sendKeyEvent(event)
-            }
-        }
-    }
-}
-
 @Composable
 private fun DirectRemoteImeHost(
     imeRequested: Boolean,
