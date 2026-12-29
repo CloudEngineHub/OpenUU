@@ -542,11 +542,17 @@ let webFaviconIcoURL = webPublicDir.appendingPathComponent("favicon.ico")
 try webIcoData.write(to: webFaviconIcoURL)
 print("  -> Wrote \(webFaviconIcoURL.path) (\(webIcoData.count) bytes, 16/32/48 multi-size ICO)")
 
-// 5b. logo-192.png (apple-touch-icon -> opaque porcelain-white plate matching iOS AppIcon)
+// 5b. logo-192.png & root apple-touch-icon(-precomposed).png (opaque porcelain-white plate matching iOS AppIcon)
 let appleTouchIcon = renderOpaqueRGB(size: 192) { ctx, rect in
     ctx.draw(iosAppIcon, in: rect)
 }
 savePNG(appleTouchIcon, to: webAssetsDir.appendingPathComponent("logo-192.png"))
+
+let rootAppleTouchIcon = renderOpaqueRGB(size: 180) { ctx, rect in
+    ctx.draw(iosAppIcon, in: rect)
+}
+savePNG(rootAppleTouchIcon, to: webPublicDir.appendingPathComponent("apple-touch-icon.png"))
+savePNG(rootAppleTouchIcon, to: webPublicDir.appendingPathComponent("apple-touch-icon-precomposed.png"))
 
 // 5c. logo.webp (192x192 transparent BrandMark) & app-icon.webp (192x192 white squircle for Dock demo)
 let cwebpPath = "/opt/homebrew/bin/cwebp"

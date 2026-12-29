@@ -4,6 +4,62 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.13.1] - 2026-12-29
+
+### English
+
+**Upgrading from v0.13.0?** Update **both ends** for **pure direct pass-through mobile input & decoupled virtual shortcut drawer** ([#106](https://github.com/onekb/OpenUU/issues/106)), **tablet external keyboard Chinese IME candidate selection & Pinyin deletion fixes** (Android & iPadOS), **automatic keyboard popup on remote text fields (`I`-beam cursor) with pixel-accurate pointer-mode detection**, and **5-minute background/screen-off keep-alive with in-place auto-reconnect & clean session window reset**.
+
+#### 1. Pure Direct Pass-Through Mobile IME, Decoupled Shortcut Drawer & Smart Canvas Lift ([#106](https://github.com/onekb/OpenUU/issues/106), Android & iOS)
+- **Unified Direct Pass-Through Input & Decoupled IME Focus (`RemoteWorkspaceView`, `RemoteWorkspaceViews`).** Uncoupled system IME focus from the virtual shortcut key drawer so collapsing or closing the shortcut panel never drops soft-keyboard focus. Opening the keyboard immediately streams characters, Chinese IME phrases, continuous voice dictation, `Backspace`, and `Return` directly to the remote host with zero extra draft-bar UI chrome.
+- **Compact Floating `Shortcuts` Pill.** Added a minimal bottom-right floating pill (`⌨️ Shortcuts ^ | ⌄`) hovering above the system soft keyboard for one-tap expansion of the virtual shortcut panel (`Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / Arrows / F1–F12`) or dismissing the soft keyboard without disturbing remote focus.
+- **Full-Size Aspect Ratio & Smart Anti-Occlusion Canvas Lift.** Opening the soft keyboard no longer vertically squashes the remote video canvas; instead, the viewport shifts smoothly upward only when the tapped target would be occluded by the keyboard while keeping touch hit-testing coordinates aligned.
+
+#### 2. Tablet External Keyboard Chinese IME Fix (Android & iPadOS)
+- **Android Post-IME Physical Key Routing (`DirectRemoteImeEditText`, `AndroidRemoteInputMapper`).** Stopped intercepting `ACTION_DOWN` in `dispatchKeyEventPreIme` before Android's `ImeInputStage`, allowing external-keyboard Chinese IMEs (Sogou, Baidu, iFlytek, WeType, Huawei Celia, Xiaomi, Samsung, Gboard) to receive `Space` (candidate selection), `1..9`, `Backspace` (Pinyin deletion), `Enter` (English commit), `Esc`, `Arrows`, and `Shift` / `Ctrl+Space` first while forwarding unconsumed keys cleanly to the remote host and supporting multi-word partial composition commits (`evaluateSentinelBufferDiff`).
+- **iPadOS Hardware Keyboard IME Pass-Through & Deferred Sentinel Reset (`DirectRemoteIMETextField`, `MobileRemoteCanvasView`).** Routed plain `Space`, `Backspace`, and unmodified `Return` through `super.pressesBegan` when `markedTextRange == nil` so third-party iPadOS keyboards (WeType, Sogou, Baidu, iFlytek) and System Wubi / Cangjie can select candidates and delete Pinyin letters natively (while preserving idle keys and modifier chords like `⌘Space`, `⌥⌫`, `⌘⌫`, `⇧⏎`, `⌘⏎`), and deferred sentinel resets asynchronously off the `UITextInput` callback stack.
+
+#### 3. Automatic Keyboard Popup on Remote Text Input Click (`I`-Beam Cursor) & Pointer-Mode Accuracy
+- **Settled Post-Click Host Cursor Sampling & Full Desktop Cursor Warping (`InputInjector.swift`, `InputInjector.cs`).** macOS and Windows Hosts now warp the physical cursor to the target click coordinates before dispatching Full Desktop clicks (restoring it cleanly afterward in `SilentMode`) and emit settled post-click cursor receipts (`+50 ms` / `+105–110 ms`) paired with a `75 ms` mobile confirmation window, reliably catching asynchronous `ibeam` updates in Electron / Chromium apps while eliminating stale `ibeam` false triggers in Trackpad (`Pointer`) mode.
+- **Pixel-Accurate `I`-Beam Glyph Classification (macOS Host).** Replaced the aspect-ratio hotspot fallback in `classifySystemCursor()` with a `32×32` alpha-rasterized slender-stem check (`isSlenderIBeamGlyph`) so square centered-hotspot cursors (`openHand`, `closedHand`, `crosshair`, custom Electron cursors) are never misclassified as `ibeam`.
+- **Zero-False-Trigger Mobile Auto-Popup (Android & iOS).** Single-tapping a remote text input (`ibeam` / `text` cursor) automatically opens the system soft keyboard (scrolling, dragging, pinching, and right-clicking never trigger it), controlled by an **Auto-open keyboard on text fields** toggle (enabled by default) in the mobile Session Control menu.
+
+#### 4. 5-Minute Background / Screen-Off Keep-Alive, In-Place Auto-Reconnect & Clean Session Window Reset
+- **5-Minute Temporary Keep-Alive & Idle Auto-Suspend.** Active controller sessions stay alive for up to **5 minutes** across app backgrounding, browser tab switches, display sleep, or screen lock (`ControllerKeepAliveService` on Android, `beginBackgroundTask` on iOS, power/session observers on macOS, Windows, and Linux, and Page Visibility timers on Web), then suspend cleanly at the 5-minute mark to save battery and relay bandwidth.
+- **In-Place Auto-Reconnect & Explicit Disconnect Window Cleanup.** Returning from a background suspend automatically reconnects and restores active remote windows in place over the preserved workspace/proxy window, whereas explicitly disconnecting or starting a new connection unconditionally clears `selectedWindowId`, `remoteWindows`, `resumeBundleId`, and `pendingFullDesktopSelect` so reconnecting returns cleanly to the App Launcher instead of reopening a stale Full Desktop with zero frames.
+
+#### 5. Platform Maintenance
+- **HarmonyOS NEXT Client Archived.** Archived `apps/ohos` to the `archive/harmonyos` branch and removed HarmonyOS NEXT packaging from `main` and the official download page.
+
+**Installation.** End active sessions before updating. macOS DMGs (`arm64` and `x86_64`) are signed with our organization `Developer ID Application` certificate and Hardened Runtime. Windows packages and plugins are unsigned. Android uses build `1301`. iOS unsigned IPA requires sideload signing. Verify downloads with [SHA256SUMS.txt](https://github.com/onekb/OpenUU/releases/download/v0.13.1/SHA256SUMS.txt).
+
+### 简体中文
+
+**从 v0.13.0 升级？** 建议**两端同步更新**以获得**移动端纯直通输入与虚拟快捷键抽屉解耦**（[#106](https://github.com/onekb/OpenUU/issues/106)）、**平板外接实体键盘中文输入法空格选字与退格删码修复**（Android & iPadOS）、**点击远端输入框（`I` 字光标）自动弹出输入法及指针模式像素级防误判**，以及**全平台切后台/息屏 5 分钟临时保活、原位无感重连与断连窗口状态清理**。
+
+#### 1. 移动端纯直通输入、虚拟快捷键抽屉解耦与防遮挡智能上移（[#106](https://github.com/onekb/OpenUU/issues/106)，Android & iOS）
+- **纯直通实时透传与输入法焦点解耦（`RemoteWorkspaceView`、`RemoteWorkspaceViews`）。** 将系统输入法宿主与虚拟功能键面板彻底解耦，收起功能键抽屉不再丢失软键盘焦点；呼出软键盘后文字、中文输入法词组、连续语音听写、退格 `⌫` 与回车 `⏎` 直接实时透传至被控端，界面清爽无额外输入框遮挡。
+- **右下角轻量「快捷键」悬浮胶囊。** 软键盘弹出且未展开功能键面板时，在软键盘右上方悬浮小巧的 `⌨️ 快捷键 ^ | ⌄` 胶囊，一键按需展开 `Esc / Tab / ⌘ / ⌃ / ⌥ / ⇧ / 方向键 / F1–F12` 快捷面板或收起软键盘。
+- **原比例画面与防遮挡平滑上移。** 呼出软键盘不再纵向挤压远端视频画面，仅当点击目标位于下半屏会被软键盘遮挡时才平滑上移画布露出输入区域，并保持触控坐标精准对齐。
+
+#### 2. 平板外接实体键盘中文输入法选字与退格修复（Android & iPadOS）
+- **Android 输入法优先分发与分段选词保护（`DirectRemoteImeEditText`、`AndroidRemoteInputMapper`）。** 移除 `dispatchKeyEventPreIme` 对 `ACTION_DOWN` 的前置抢占，使搜狗、百度、讯飞、微信输入法、小艺、小米/三星系统输入法及 Gboard 在外接键盘候选条模式下优先处理 `Space`（空格选字）、`1..9` 选词、`Backspace`（退格删拼音）、`Enter`（回车上屏英文）、`Esc`、方向键与中英文切换，未消费按键自动透传远端，并通过增量前缀对比（`evaluateSentinelBufferDiff`）支持长句分段选词。
+- **iPadOS 外接键盘候选流放行与异步哨兵复位（`DirectRemoteIMETextField`、`MobileRemoteCanvasView`）。** 在 `markedTextRange == nil` 时放行普通 `Space`、`Backspace` 与无修饰 `Return` 进入 `super.pressesBegan`，使系统五笔/仓颉及微信、搜狗、百度等第三方输入法正常完成空格选字与退格删码（空闲按键及 `⌘Space`、`⌥⌫`、`⌘⌫`、`⇧⏎`、`⌘⏎` 等修饰组合键保持精确透传），并在下一 RunLoop 异步复位哨兵文本避免打断连续拼音选词。
+
+#### 3. 点击远端输入框（`I` 字光标）自动弹出输入法与指针模式防误判
+- **被控端全桌面光标瞬移定位与点击后稳定采样（`InputInjector.swift`、`InputInjector.cs`）。** 修复 macOS 与 Windows 全桌面模式下点击前未将物理光标瞬移至目标坐标导致误采样旧输入框 `ibeam` 的问题（静音模式下点击后自动归位），改为点击释放后 `+50 ms` / `+105–110 ms` 稳定采样配合手机端 `75 ms` 确认防抖，既能精准捕捉 Electron / Chromium 应用异步光标切换，又彻底消除指针模式点击普通区域的误触发。
+- **macOS 像素级细长 `I` 形光标识别。** 将 `classifySystemCursor()` 中的宽高比兜底逻辑升级为 `32×32` 像素轮廓细长竖杆校验（`isSlenderIBeamGlyph`），避免将抓手、十字及 Electron 方形居中热点光标误判为 `ibeam`。
+- **移动端防误触自动呼出（Android & iOS）。** 单指轻点远端可输入区域后自动弹出系统软键盘（滑动滚屏、拖拽、双指缩放、长按右键均不触发），可在移动端会话控制菜单中通过**「点击输入框自动弹出输入法」**开关控制（默认开启）。
+
+#### 4. 全平台切后台 / 息屏 5 分钟临时保活、原位自动重连与断连窗口清理
+- **5 分钟临时保活与超时节能暂挂。** 控制端在临时切后台、浏览器切标签页、显示器休眠或锁屏时（Android `ControllerKeepAliveService` 前台服务、iOS 后台任务、macOS / Windows / Linux 电源与锁屏监听、Web 页面可见性计时），自动维持当前连接最多 **5 分钟**，满 5 分钟自动暂挂以节省电量与中继流量。
+- **原位无感重连与主动断连窗口重置。** 切后台暂挂后回到前台或亮屏解锁时，在原远控工作区或桌面代理窗口内直接重连并恢复先前打开的窗口；主动断开连接或重新发起连接时则彻底清空 `selectedWindowId`、`remoteWindows`、`resumeBundleId` 与 `pendingFullDesktopSelect`，干净回到应用选择列表，修复重连直接进入无视频帧“整个桌面”的问题。
+
+#### 5. 平台维护调整
+- **归档 HarmonyOS NEXT 客户端。** 已将 `apps/ohos` 归档至 `archive/harmonyos` 分支，并从 `main` 主分支及官网下载页下线鸿蒙客户端维护。
+
+**安装说明。** 更新前请先断开正在进行的远控会话。macOS 双架构 DMG（`arm64` 与 `x86_64`）均已使用组织 `Developer ID Application` 证书与 Hardened Runtime 签名；Windows 安装包与插件未签名；Android 版本号为 `1301`；iOS 未签名 IPA 需自签安装。下载后可通过 [SHA256SUMS.txt](https://github.com/onekb/OpenUU/releases/download/v0.13.1/SHA256SUMS.txt) 校验文件完整性。
+
 ## [v0.13.1-exp.3] - 2026-12-28 (Beta Pre-release)
 
 ### English

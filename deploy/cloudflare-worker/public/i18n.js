@@ -1345,7 +1345,7 @@ Requirements:
     }
   };
 
-  const I18N_ASSET_VER = "20261225-1";
+  const I18N_ASSET_VER = "20261229-1";
   let currentLang = detectInitialLang();
   const pendingLoads = {};
 
