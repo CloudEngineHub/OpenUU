@@ -18,6 +18,14 @@ final class RemoteProxyNSWindow: NSWindow {
             break
         }
         super.sendEvent(event)
+        // AppKit may deliver an up to NSWindow without calling the original hit view
+        // (e.g. a background click). Only finish a press that the view actually sent.
+        switch event.type {
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            (contentView as? ProxyInteractiveView)?.finishMouseUp(event)
+        default:
+            break
+        }
     }
 }
 
@@ -393,6 +401,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         settleAspectTask = nil
         displayReadyWatchdogTask?.cancel()
         displayReadyWatchdogTask = nil
+        interactiveView.releaseTrackedMouseButtons()
         interactiveView.releaseAllTrackedKeys()
         systemShortcutTap?.stop()
         systemShortcutTap = nil
@@ -407,6 +416,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         settleAspectTask = nil
         displayReadyWatchdogTask?.cancel()
         displayReadyWatchdogTask = nil
+        interactiveView.releaseTrackedMouseButtons()
         interactiveView.releaseAllTrackedKeys()
         systemShortcutTap?.stop()
         systemShortcutTap = nil
@@ -432,6 +442,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         lastResignedKeyAt = CFAbsoluteTimeGetCurrent()
+        interactiveView.releaseTrackedMouseButtons()
         interactiveView.releaseAllTrackedKeys()
         systemShortcutTap?.handleWindowResignedKey()
     }
@@ -1206,6 +1217,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
     }
     var remoteWindowID: UInt32 = 0 {
+        willSet {
+            if newValue != remoteWindowID { releaseTrackedMouseButtons() }
+        }
         didSet {
             hoverBar.setFullDesktopMode(remoteWindowID == MultiWindowCaptureManager.fullDesktopWindowID)
         }
@@ -1252,7 +1266,16 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     private var lastClickWindowPoint: NSPoint?
-    private var isLocalLeftMouseDown = false
+    private struct MousePress {
+        let windowID: UInt32
+        var x: Float
+        var y: Float
+        let clicks: UInt32
+        var sawPhysicalDown: Bool
+        var missedUp = false
+    }
+    private var mousePresses: [UInt32: MousePress] = [:]
+    private var mouseReleaseWatch: Task<Void, Never>?
     private var didStartLocalDragOut = false
     private var activeSentKeys: [UInt16: TrackedKeyPress] = [:]
     private var localKeyUpMonitor: Any?
@@ -1373,6 +1396,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             return
         }
         if reconnecting {
+            releaseTrackedMouseButtons()
             releaseAllTrackedKeys()
             reconnectOverlay.setMessage(message)
             reconnectOverlay.isHidden = false
@@ -1515,6 +1539,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
                 NSEvent.removeMonitor(monitor)
                 localKeyUpMonitor = nil
             }
+            releaseTrackedMouseButtons()
             releaseAllTrackedKeys()
         }
     }
@@ -1761,45 +1786,106 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 0, modifiers: modifierMask(event.modifierFlags))
     }
 
-    override func mouseDown(with event: NSEvent) {
-        if window?.firstResponder !== self {
-            window?.makeFirstResponder(self)
-        }
-        lastClickWindowPoint = event.locationInWindow
-        isLocalLeftMouseDown = true
-        didStartLocalDragOut = false
-        pendingDragOutItems.removeAll()
-        activeDraggedOutBlobIDs.removeAll()
-        lastDragEvent = event
+    private func forwardMouseDown(_ event: NSEvent, button: UInt32) {
+        guard remoteWindowID != 0 else { return }
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
+        if mousePresses[button] != nil { finishMousePress(button) }
         let (x, y) = remotePoint(from: event)
-        onDebugLog?(L10n.f("log.proxy_sent_click", x, y, remoteWindowID))
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 0, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        isLocalLeftMouseDown = false
-        lastDragEvent = nil
-        if didStartLocalDragOut {
+        if button == 0 {
+            lastClickWindowPoint = event.locationInWindow
             didStartLocalDragOut = false
             pendingDragOutItems.removeAll()
-            return
+            activeDraggedOutBlobIDs.removeAll()
+            lastDragEvent = event
+            onDebugLog?(L10n.f("log.proxy_sent_click", x, y, remoteWindowID))
         }
-        if !pendingDragOutItems.isEmpty {
+        let clicks = UInt32(event.clickCount)
+        mousePresses[button] = MousePress(windowID: remoteWindowID, x: x, y: y, clicks: clicks,
+                                         sawPhysicalDown: NSEvent.pressedMouseButtons & (1 << button) != 0)
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: button,
+                         clickCount: clicks, modifiers: modifierMask(event.modifierFlags))
+        startMouseReleaseWatch()
+    }
+
+    // A system gesture or another window can consume the entire up. A long press has
+    // no time limit. Require a real down and two released samples, so synthetic clicks
+    // that never set the global button state still use their own up event.
+    private func startMouseReleaseWatch() {
+        guard mouseReleaseWatch == nil else { return }
+        mouseReleaseWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(24))
+                guard !Task.isCancelled, let self else { return }
+                let buttons = NSEvent.pressedMouseButtons
+                for (button, var press) in self.mousePresses {
+                    if buttons & (1 << button) != 0 {
+                        press.sawPhysicalDown = true
+                        press.missedUp = false
+                    } else if press.sawPhysicalDown {
+                        if press.missedUp {
+                            self.finishMousePress(button)
+                            continue
+                        }
+                        press.missedUp = true
+                    }
+                    self.mousePresses[button] = press
+                }
+            }
+        }
+    }
+
+    private func takeMousePress(_ button: UInt32) -> MousePress? {
+        let press = mousePresses.removeValue(forKey: button)
+        if mousePresses.isEmpty {
+            mouseReleaseWatch?.cancel()
+            mouseReleaseWatch = nil
+        }
+        return press
+    }
+
+    fileprivate func finishMouseUp(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseUp: finishMousePress(0, event: event)
+        case .rightMouseUp: finishMousePress(1, event: event)
+        case .otherMouseUp: finishMousePress(2, event: event)
+        default: break
+        }
+    }
+
+    private func finishMousePress(_ button: UInt32, event: NSEvent? = nil) {
+        guard let press = takeMousePress(button) else { return }
+        if button == 0 {
+            lastDragEvent = nil
             let unclaimed = pendingDragOutItems
             pendingDragOutItems.removeAll()
             for item in unclaimed {
                 DragOutTransferCoordinator.shared.abandonUnclaimedDragOut(blobID: item.blobID)
             }
         }
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 0, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        let (x, y) = event.map { remotePoint(from: $0) } ?? (press.x, press.y)
+        bridge.sendMouse(windowID: press.windowID, x: x, y: y, type: 2, button: button,
+                         clickCount: event.map { UInt32($0.clickCount) } ?? press.clicks,
+                         modifiers: event.map { modifierMask($0.modifierFlags) } ?? 0)
     }
 
+    func releaseTrackedMouseButtons() {
+        for button in Array(mousePresses.keys) { finishMousePress(button) }
+    }
+
+    private func forwardMouseDrag(_ event: NSEvent, button: UInt32) {
+        guard var press = mousePresses[button] else { return }
+        (press.x, press.y) = remotePoint(from: event)
+        mousePresses[button] = press
+        bridge.sendMouse(windowID: press.windowID, x: press.x, y: press.y, type: 3, button: button,
+                         modifiers: modifierMask(event.modifierFlags))
+    }
+
+    override func mouseDown(with event: NSEvent) { forwardMouseDown(event, button: 0) }
+    override func mouseUp(with event: NSEvent) { finishMouseUp(event) }
+
     override func mouseDragged(with event: NSEvent) {
+        guard mousePresses[0] != nil, !didStartLocalDragOut else { return }
         lastDragEvent = event
-        if didStartLocalDragOut {
-            return
-        }
         let local = convert(event.locationInWindow, from: nil)
         updateDebugHUDDodge(for: local)
         // As soon as Host notifies drag-out metadata (or finishes streaming) and cursor reaches the window edge,
@@ -1808,14 +1894,13 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             beginNativeLocalDragOut(with: pendingDragOutItems, event: event)
             return
         }
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 0, modifiers: modifierMask(event.modifierFlags))
+        forwardMouseDrag(event, button: 0)
     }
 
     /// Receives drag-out file descriptor(s) from Host as soon as the user begins dragging inside the remote window.
     /// Returns `true` if this view accepted the drag-out (either queued while still inside window or started immediately).
     func deliverDragOutItems(_ descriptors: [DragOutItemDescriptor]) -> Bool {
-        guard !descriptors.isEmpty, isLocalLeftMouseDown, !didStartLocalDragOut else {
+        guard !descriptors.isEmpty, mousePresses[0] != nil, !didStartLocalDragOut else {
             return false
         }
         for desc in descriptors where !pendingDragOutItems.contains(where: { $0.blobID == desc.blobID }) {
@@ -1847,6 +1932,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         guard !dragItems.isEmpty else { return }
 
+        // The deferred Esc + up sequence below takes ownership of this release.
+        _ = takeMousePress(0)
         didStartLocalDragOut = true
         activeDraggedOutBlobIDs = claimedIDs
         pendingDragOutItems.removeAll()
@@ -1881,49 +1968,24 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         // AppKit consumes the final mouseUp inside NSDraggingSession, so reset drag state cleanly here!
         let finishedIDs = activeDraggedOutBlobIDs
         activeDraggedOutBlobIDs.removeAll()
-        isLocalLeftMouseDown = false
         didStartLocalDragOut = false
         lastDragEvent = nil
         pendingDragOutItems.removeAll()
         DragOutTransferCoordinator.shared.noteDraggingSessionEnded(blobIDs: finishedIDs, operation: operation)
     }
 
-    override func rightMouseDown(with event: NSEvent) {
-        if window?.firstResponder !== self {
-            window?.makeFirstResponder(self)
-        }
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 1, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
-    }
-
-    override func rightMouseUp(with event: NSEvent) {
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 1, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
-    }
-
+    override func rightMouseDown(with event: NSEvent) { forwardMouseDown(event, button: 1) }
+    override func rightMouseUp(with event: NSEvent) { finishMouseUp(event) }
     override func rightMouseDragged(with event: NSEvent) {
         updateDebugHUDDodge(for: convert(event.locationInWindow, from: nil))
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 1, modifiers: modifierMask(event.modifierFlags))
+        forwardMouseDrag(event, button: 1)
     }
 
-    override func otherMouseDown(with event: NSEvent) {
-        if window?.firstResponder !== self {
-            window?.makeFirstResponder(self)
-        }
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 2, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
-    }
-
-    override func otherMouseUp(with event: NSEvent) {
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 2, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
-    }
-
+    override func otherMouseDown(with event: NSEvent) { forwardMouseDown(event, button: 2) }
+    override func otherMouseUp(with event: NSEvent) { finishMouseUp(event) }
     override func otherMouseDragged(with event: NSEvent) {
         updateDebugHUDDodge(for: convert(event.locationInWindow, from: nil))
-        let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 2, modifiers: modifierMask(event.modifierFlags))
+        forwardMouseDrag(event, button: 2)
     }
 
     override func scrollWheel(with event: NSEvent) {

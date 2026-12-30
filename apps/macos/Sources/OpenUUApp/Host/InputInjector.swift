@@ -24,7 +24,8 @@ final class InputInjector: @unchecked Sendable {
     private var savedHostCursorPosition: CGPoint?
     private var lastKnownHostCursorPosition: CGPoint?
     private var pendingCursorRestore: DispatchWorkItem?
-    private var isRemoteMouseButtonDown: Bool = false
+    private var remoteMouseButton: CGMouseButton?
+    private var isRemoteMouseButtonDown: Bool { remoteMouseButton != nil }
     private var lastMouseDownPostedAt: CFAbsoluteTime = 0
     private var lastMouseEventPoint: CGPoint?
     private var dragPasteboardBaselineCount: Int = 0
@@ -251,6 +252,38 @@ final class InputInjector: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    // Only release input this injector owns. A retired session may never deliver its final up.
+    func releaseSessionInput() {
+        injectQueue.async { [weak self] in
+            guard let self else { return }
+            self.releaseHeldMouseButton()
+            self.releaseAllInjectedModifiers()
+        }
+    }
+
+    private func releaseHeldMouseButton() {
+        guard let button = remoteMouseButton, let point = lastMouseEventPoint else { return }
+        let type: CGEventType = button == .right ? .rightMouseUp : (button == .center ? .otherMouseUp : .leftMouseUp)
+        if let event = CGEvent(mouseEventSource: privateEventSource, mouseType: type,
+                               mouseCursorPosition: point, mouseButton: button) {
+            Self.applyModifierFlags([], to: event)
+            event.post(tap: .cghidEventTap)
+        }
+        remoteMouseButton = nil
+        lastMouseEventPoint = nil
+        dragOutEmittedForCurrentDrag = false
+    }
+
+    private func beginMousePress(_ button: CGMouseButton, at point: CGPoint) {
+        if isRemoteMouseButtonDown {
+            releaseHeldMouseButton()
+            releaseAllInjectedModifiers()
+            usleep(10_000)
+        }
+        remoteMouseButton = button
+        lastMouseEventPoint = point
     }
 
     func handleControlEvent(_ msg: ControlEventMessage) {
@@ -627,14 +660,7 @@ final class InputInjector: @unchecked Sendable {
             var dx: Int64 = 0
             var dy: Int64 = 0
             if type == 1 {
-                if isRemoteMouseButtonDown {
-                    if let strayUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: lastMouseEventPoint ?? point, mouseButton: .left) {
-                        strayUp.post(tap: .cghidEventTap)
-                    }
-                    usleep(10_000)
-                }
-                isRemoteMouseButtonDown = true
-                lastMouseEventPoint = point
+                beginMousePress(cgButton, at: point)
                 captureHostCursorBeforeWarp()
                 CGWarpMouseCursorPosition(point)
                 CGAssociateMouseAndMouseCursorPosition(1)
@@ -651,8 +677,10 @@ final class InputInjector: @unchecked Sendable {
                 }
                 lastMouseEventPoint = point
             } else if type == 2 {
-                isRemoteMouseButtonDown = false
-                lastMouseEventPoint = nil
+                if remoteMouseButton == cgButton {
+                    remoteMouseButton = nil
+                    lastMouseEventPoint = nil
+                }
                 pendingCursorRestore?.cancel()
                 pendingCursorRestore = nil
                 let elapsedSinceDown = CFAbsoluteTimeGetCurrent() - lastMouseDownPostedAt
@@ -1219,16 +1247,7 @@ final class InputInjector: @unchecked Sendable {
         var dragDeltaY: Int64 = 0
 
         if type == 1 {
-            // Auto-heal if a previous drag's mouseUp was swallowed so WindowServer/WeChat never stays stuck.
-            if isRemoteMouseButtonDown {
-                OpenUULogger.shared.warn("INPUT", "auto_heal stuck mouseDown before new click win=\(windowID)")
-                if let strayUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: lastMouseEventPoint ?? clickPoint, mouseButton: .left) {
-                    strayUp.post(tap: .cghidEventTap)
-                }
-                usleep(10_000)
-            }
-            isRemoteMouseButtonDown = true
-            lastMouseEventPoint = clickPoint
+            beginMousePress(cgButton, at: clickPoint)
             dragPasteboardBaselineCount = NSPasteboard(name: .drag).changeCount
             dragOutEmittedForCurrentDrag = false
             captureHostCursorBeforeWarp()
@@ -1282,8 +1301,10 @@ final class InputInjector: @unchecked Sendable {
                 CGAssociateMouseAndMouseCursorPosition(1)
             }
         } else if type == 2 {
-            isRemoteMouseButtonDown = false
-            lastMouseEventPoint = nil
+            if remoteMouseButton == cgButton {
+                remoteMouseButton = nil
+                lastMouseEventPoint = nil
+            }
             pendingCursorRestore?.cancel()
             pendingCursorRestore = nil
             // When `mouseDown` slept 55ms+ to activate/raise the window, `mouseUp` is often already queued on

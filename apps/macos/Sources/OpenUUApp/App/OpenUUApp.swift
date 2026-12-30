@@ -738,10 +738,13 @@ final class AppState: ObservableObject {
 
     private func setupHostCallbacks() {
         let generation = hostCaptureGeneration
+        let injector = inputInjector
         hostBridge.onStatus = { [weak self] msg in
             let connected = msg.hasPrefix("client connected:")
             let disconnected = msg == "client disconnected"
             let session = (connected || disconnected) ? generation.advance() : generation.current
+            // Enqueue on the same serial input queue before the next client's first event.
+            if connected || disconnected { injector.releaseSessionInput() }
             // Use FIFO DispatchQueue.main.async so synchronous state resets on `client connected:`
             // always execute strictly before subsequent `stream_quality` / `start_session` control events.
             DispatchQueue.main.async {
@@ -2052,6 +2055,7 @@ final class AppState: ObservableObject {
         captureManager.setLink(.lan, rttMs: 0)
         sleepPreventer.releaseAll()
         hostBridge.stopHost()
+        inputInjector.releaseSessionInput()
         inputInjector.setMobileViewportTarget(onlyMobileWindow: false, targetWindowID: 0)
         inputInjector.setVirtualDisplayID(0)
         virtualDisplayManager.destroyVirtualDisplay()
