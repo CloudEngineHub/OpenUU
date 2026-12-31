@@ -1038,7 +1038,7 @@ impl MainWindow {
 
         {
             let core = self.core.clone();
-            let win = self.window.clone();
+            let win = self.win.clone();
             let be = backup_entries.clone();
             let mb = managed_backups_state.clone();
             let cs = claimed_state.clone();

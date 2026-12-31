@@ -210,7 +210,9 @@ public sealed class WanConfigModel : IEquatable<WanConfigModel>
 
     public override bool Equals(object? obj) => Equals(obj as WanConfigModel);
     public override int GetHashCode() =>
-        HashCode.Combine(CoordUrl, RelayUrl, BackupRelays.Count, RelayAuthToken ?? "", EnablePublicFallback, AllowInsecureTls, AllowDirectInterface, AllowCrossSubnetLan, LanOnly);
+        HashCode.Combine(
+            HashCode.Combine(CoordUrl, RelayUrl, BackupRelays.Count, RelayAuthToken ?? ""),
+            EnablePublicFallback, AllowInsecureTls, AllowDirectInterface, AllowCrossSubnetLan, LanOnly);
 }
 
 public sealed class BackupRelaysFetchResultModel

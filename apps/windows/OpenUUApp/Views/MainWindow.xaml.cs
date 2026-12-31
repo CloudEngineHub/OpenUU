@@ -2713,7 +2713,7 @@ public partial class MainWindow : Window
                         Text = L10n.T("net.backup_empty"),
                         FontSize = 12,
                         Foreground = (SolidColorBrush)FindResource("TextSecondary"),
-                        HorizontalAlignment = HorizontalAlignment.Center,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
                         Margin = new Thickness(0, 56, 0, 56)
                     });
                 }

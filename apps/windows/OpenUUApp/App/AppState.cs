@@ -1740,7 +1740,7 @@ public sealed class AppState : ObservableBase, IDisposable
             }
             WanManagedBackupRelays = snap.WanConfig.ManagedBackupRelays.ToList();
             WanBackupRelaysClaimed = true;
-            NotifyChanged();
+            OnPropertyChanged(string.Empty);
         }
 
         if (syncWanFields)
@@ -1782,7 +1782,7 @@ public sealed class AppState : ObservableBase, IDisposable
             return new BackupRelaysFetchResultModel { Ok = false };
         HostBridge.SetWanConfig(draft);
         IsFetchingBackupRelays = true;
-        NotifyChanged();
+        OnPropertyChanged(string.Empty);
         try
         {
             var res = await HostBridge.FetchBackupRelaysAsync();
@@ -1810,7 +1810,7 @@ public sealed class AppState : ObservableBase, IDisposable
         finally
         {
             IsFetchingBackupRelays = false;
-            NotifyChanged();
+            OnPropertyChanged(string.Empty);
         }
     }
 
@@ -1848,7 +1848,7 @@ public sealed class AppState : ObservableBase, IDisposable
             DiagBridge.SetWanConfig(synced);
             foreach (var s in _sessions.Values)
                 s.Bridge.SetWanConfig(synced);
-            NotifyChanged();
+            OnPropertyChanged(string.Empty);
             return;
         }
         if (res.Checked && res.Changed)
@@ -1874,7 +1874,7 @@ public sealed class AppState : ObservableBase, IDisposable
         DiagBridge.SetWanConfig(cfg);
         foreach (var s in _sessions.Values)
             s.Bridge.SetWanConfig(cfg);
-        NotifyChanged();
+        OnPropertyChanged(string.Empty);
     }
 
     public void ProbeAllSavedDevicesNow()
