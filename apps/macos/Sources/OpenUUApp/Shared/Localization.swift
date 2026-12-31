@@ -1205,7 +1205,7 @@ enum L10n {
         "net.add_backup_relay": Entry(zhHans: "+ 添加备用节点", zhHant: "+ 新增備用節點", en: "+ Add Node"),
         "net.fetch_backup_relays": Entry(zhHans: "获取最新备用", zhHant: "取得最新備用", en: "Fetch Cloud Backups"),
         "net.fetching_backup_relays": Entry(zhHans: "正在获取...", zhHant: "正在取得...", en: "Fetching..."),
-        "net.backup_relays_hint": Entry(zhHans: "直连 IP 免域名备案；每日自动检测云端更新，点「获取最新备用」可随时同步并恢复每日提醒", zhHant: "直連 IP 免網域備案；每日自動檢測雲端更新，點「取得最新備用」可隨時同步並恢復每日提醒", en: "Direct IP nodes need no domain; checked daily for updates, click Fetch to sync & resume reminders"),
+        "net.backup_relays_hint": Entry(zhHans: "支持填写直连 IP 或完整地址；每日自动检测云端更新，点「获取最新备用」可随时同步并恢复每日提醒", zhHant: "支援填寫直連 IP 或完整位址；每日自動檢測雲端更新，點「取得最新備用」可隨時同步並恢復每日提醒", en: "Supports direct IP or full relay URLs; checked daily for updates, click Fetch to sync & resume reminders"),
         "net.inline_token_ph": Entry(zhHans: "鉴权 Token（无则留空）", zhHant: "驗證 Token（無則留空）", en: "Auth Token (optional)"),
         "net.backup_dlg_title": Entry(zhHans: "检测到备用中继节点更新", zhHant: "偵測到備用中繼節點更新", en: "Backup Relay Nodes Updated"),
         "net.backup_dlg_sub": Entry(zhHans: "对比当前本地配置与云端下发更新（你手动添加的自定义节点会自动保留）", zhHant: "對比目前本機設定與雲端下發更新（你手動新增的自訂節點會自動保留）", en: "Compare your current local nodes with the latest cloud update (your custom nodes are preserved)"),

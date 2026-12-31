@@ -11,7 +11,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 **Beta preview introducing cloud-dispatched direct-IP backup relay nodes with per-node auth tokens & daily side-by-side comparison prompts, native macOS Remote File Manager folder drag-out / drop-in & live-video upload pacing, cross-platform key-hold auto-repeat & sticky modifier preservation, bidirectional `A → B → A` clipboard sync (#99), and macOS mouse release / double-click / WeChat 4.0 popover fixes.**
 
 #### 1. Cloud-Dispatched Backup Relays, Direct-IP Support & Daily Diff Prompt (All Platforms & Coord)
-- **Multi-Node Backup Relays & Direct-IP Normalization (`openuu-core`, `openuu-coord`, Cloudflare Worker).** Added support for multiple backup relay endpoints alongside the primary relay URL, including domain-free bare IPv4/IPv6 / `IP:port` addresses (automatically normalized to `http://` with doomed UDP `7842` QAD probes disabled on plain-HTTP relays). Both ends advertise their ordered `relay_urls` in coordination presence cards and Tickets so peers intersect and negotiate onto a shared relay node automatically.
+- **Multi-Node Backup Relays & Direct-IP Normalization (`openuu-core`, `openuu-coord`, Cloudflare Worker).** Added support for multiple backup relay endpoints alongside the primary relay URL, including bare IPv4/IPv6 / `IP:port` addresses (automatically normalized to `http://` with doomed UDP `7842` QAD probes disabled on plain-HTTP relays). Both ends advertise their ordered `relay_urls` in coordination presence cards and Tickets so peers intersect and negotiate onto a shared relay node automatically.
 - **Inline Dual-Box Per-Node Auth Tokens.** Replaced the legacy global relay token field with widened inline `[ Endpoint / Bare IP ]  [ Per-Node Auth Token ]` dual-box inputs across macOS, Windows, Linux, iOS, and Android.
 - **Cloud `/v1/relay-pool`, First-Use Auto-Claim & Custom Side-by-Side Diff Dialog.** Clients silently auto-claim cloud-dispatched backup relays on first launch, support manual refresh (`Fetch Cloud Backups`), and check `/v1/relay-pool` every 24 hours—staying completely silent when unchanged or presenting a custom themed side-by-side comparison dialog (`Current Local Config` vs `Updated Config`) with **Apply Changes**, **Cancel**, and **Don't Remind Again** (resumed automatically upon manual fetch) while preserving user-added custom nodes.
 
@@ -36,10 +36,10 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
-**Beta 抢先体验版：新增云端下发免备案裸 IP 备用中继节点（同行独立密钥框 + 每日双栏对比提醒）、macOS 远程文件管理器原生文件夹拖出/拖入与视频优先流控、全平台长按按键连发与虚拟修饰键保持、双向剪贴板 `A → B → A` 重复复制同步（#99），以及 macOS 鼠标释放恢复、双击防漂移与微信 4.0 浮窗交互修复。**
+**Beta 抢先体验版：新增云端下发直连 IP 备用中继节点（同行独立密钥框 + 每日双栏对比提醒）、macOS 远程文件管理器原生文件夹拖出/拖入与视频优先流控、全平台长按按键连发与虚拟修饰键保持、双向剪贴板 `A → B → A` 重复复制同步（#99），以及 macOS 鼠标释放恢复、双击防漂移与微信 4.0 浮窗交互修复。**
 
-#### 1. 云端下发备用中继节点、免备案裸 IP 直连与每日双栏对比提醒（全平台 + 协调服务）
-- **多备用中继节点与裸 IP 自动协商（`openuu-core`、`openuu-coord`、Cloudflare Worker）。** 在主中继链接之外新增支持多个备用中继节点，支持直接填写免备案裸 IP / `IP:端口`（自动补全 `http://` 并关闭纯 HTTP 节点无效的 UDP `7842` QAD 探测）；两端在在线状态卡与连接 Ticket 中携带完整 `relay_urls` 列表，自动求交集协商落到同一可用中继节点。
+#### 1. 云端下发备用中继节点、IP 直连支持与每日双栏对比提醒（全平台 + 协调服务）
+- **多备用中继节点与 IP 自动协商（`openuu-core`、`openuu-coord`、Cloudflare Worker）。** 在主中继链接之外新增支持多个备用中继节点，支持直接填写 IP / `IP:端口`（自动补全 `http://` 并关闭纯 HTTP 节点无效的 UDP `7842` QAD 探测）；两端在在线状态卡与连接 Ticket 中携带完整 `relay_urls` 列表，自动求交集协商落到同一可用中继节点。
 - **加宽同行双框独立鉴权。** macOS、Windows、Linux、iOS 与 Android 统一采用加宽的 `[ 节点地址 / 裸 IP ]  [ 该节点独立鉴权密钥 ]` 同行双框布局，告别单一全局共用密钥。
 - **云端 `/v1/relay-pool`、首次静默申领与自定义左右对比面板。** 首次启动自动静默申领云端备用线路，支持手动点击「获取最新备用」；每 24 小时后台自动比对，一致时静默无感，发生变更时弹出自定义品牌风格**左右双栏对比面板**（`当前本地配置` vs `更新后配置`），支持 **确认修改 / 取消 / 不再提醒**（手动点击获取后自动恢复每日检测），并完整保留用户自行添加的自定义节点。
 

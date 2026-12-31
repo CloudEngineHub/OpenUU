@@ -793,7 +793,7 @@ object L10n {
         "settings.add_backup_relay" to Entry("+ 添加备用节点", "+ 新增備用節點", "+ Add Node"),
         "settings.fetch_backup_relays" to Entry("获取最新备用", "取得最新備用", "Fetch Cloud Backups"),
         "settings.fetching_backup_relays" to Entry("正在获取...", "正在取得...", "Fetching..."),
-        "settings.backup_relays_hint" to Entry("直连 IP 免域名备案；每日自动检测更新，点「获取最新备用」可随时同步并恢复每日提醒", "直連 IP 免網域備案；每日自動檢測更新，點「取得最新備用」可隨時同步並恢復每日提醒", "Direct IP nodes need no domain; checked daily for updates, tap Fetch to sync & resume reminders"),
+        "settings.backup_relays_hint" to Entry("支持填写直连 IP 或完整地址；每日自动检测更新，点「获取最新备用」可随时同步并恢复每日提醒", "支援填寫直連 IP 或完整位址；每日自動檢測更新，點「取得最新備用」可隨時同步並恢復每日提醒", "Supports direct IP or full relay URLs; checked daily for updates, tap Fetch to sync & resume reminders"),
         "settings.inline_token_ph" to Entry("Token (可选)", "Token (選填)", "Token"),
         "settings.backup_dlg_title" to Entry("检测到备用中继节点更新", "偵測到備用中繼節點更新", "Backup Relay Nodes Updated"),
         "settings.backup_dlg_sub" to Entry("对比当前本地节点与云端最新配置（自定义节点自动保留）", "對比目前本機節點與雲端最新設定（自訂節點自動保留）", "Compare current local nodes with cloud update (custom nodes preserved)"),
