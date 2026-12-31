@@ -147,6 +147,14 @@ private struct WorkspaceBodyView: View {
         .sheet(isPresented: $state.updater.showingUpdateSheet) {
             SoftwareUpdateSheet(updater: state.updater)
         }
+        .sheet(item: $state.pendingBackupRelaysDiff) { diff in
+            BackupRelaysDiffSheet(
+                diff: diff,
+                onApply: { state.applyPendingBackupRelaysDiff(diff) },
+                onCancel: { state.pendingBackupRelaysDiff = nil },
+                onMute: { state.mutePendingBackupRelaysDiff() }
+            )
+        }
         .sheet(isPresented: $state.communityFeed.showingGroupChatSheet) {
             GroupChatSheet(manager: state.communityFeed)
         }

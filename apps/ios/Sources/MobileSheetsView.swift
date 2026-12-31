@@ -205,6 +205,9 @@ struct SettingsLogsSheet: View {
 
     @State private var coordURL = OpenUUConstants.defaultCoordURL
     @State private var relayURL = OpenUUConstants.defaultRelayURL
+    @State private var backupRows: [MobileBackupRelayRow] = []
+    @State private var managedBackupRelays: [String] = []
+    @State private var backupRelaysClaimed = false
     @State private var relayToken = ""
     @State private var enablePublicFallback = true
     @State private var allowInsecureTLS = false
@@ -304,13 +307,105 @@ struct SettingsLogsSheet: View {
                         .font(.system(.callout, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField(L10n.t("settings.relay_url"), text: $relayURL)
-                        .font(.system(.callout, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField(L10n.t("settings.relay_token"), text: $relayToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    HStack(spacing: 8) {
+                        TextField(L10n.t("settings.relay_url"), text: $relayURL)
+                            .font(.system(.callout, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Divider()
+                        TextField(L10n.t("settings.inline_token_ph"), text: $relayToken)
+                            .font(.system(.callout, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .frame(minWidth: 148, maxWidth: 180)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(L10n.t("settings.backup_relays"))
+                                .font(.subheadline)
+                                .foregroundStyle(OpenUUTheme.textSecondary)
+                            Spacer()
+                            Button(L10n.t("settings.add_backup_relay")) {
+                                backupRows.append(MobileBackupRelayRow(url: "", token: ""))
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.borderless)
+
+                            Button(
+                                viewModel.isFetchingBackupRelays
+                                    ? L10n.t("settings.fetching_backup_relays")
+                                    : L10n.t("settings.fetch_backup_relays")
+                            ) {
+                                var urls: [String] = []
+                                var toks: [String: String] = [:]
+                                for r in backupRows {
+                                    let u = r.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !u.isEmpty else { continue }
+                                    if !urls.contains(u) { urls.append(u) }
+                                    let t = r.token.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !t.isEmpty { toks[u] = t }
+                                }
+                                let draft = WanConfigModel(
+                                    coord_url: coordURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    relay_url: relayURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    backup_relays: urls,
+                                    backup_relay_tokens: toks,
+                                    managed_backup_relays: managedBackupRelays,
+                                    backup_relays_claimed: backupRelaysClaimed,
+                                    backup_relays_mute_auto_check: false,
+                                    backup_relays_last_check_ms: viewModel.wanConfig.backup_relays_last_check_ms,
+                                    relay_auth_token: relayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    enable_public_fallback: enablePublicFallback,
+                                    allow_insecure_tls: allowInsecureTLS,
+                                    allow_cross_subnet_lan: allowCrossSubnetLan,
+                                    lan_only: lanOnly
+                                )
+                                Task {
+                                    if case .success(let updated) = await viewModel.fetchLatestBackupRelays(draft: draft) {
+                                        let newToks = viewModel.wanConfig.backup_relay_tokens ?? [:]
+                                        backupRows = updated.map { MobileBackupRelayRow(url: $0, token: newToks[$0] ?? "") }
+                                        managedBackupRelays = viewModel.wanConfig.managed_backup_relays ?? updated
+                                        backupRelaysClaimed = true
+                                        wanSaveMessage = L10n.t("settings.saved")
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { wanSaveMessage = nil }
+                                    }
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .disabled(viewModel.isFetchingBackupRelays)
+                        }
+
+                        ForEach($backupRows) { $row in
+                            HStack(spacing: 8) {
+                                TextField(L10n.t("settings.backup_relay_ph"), text: $row.url)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+
+                                Divider()
+
+                                TextField(L10n.t("settings.inline_token_ph"), text: $row.token)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .frame(minWidth: 142, maxWidth: 172)
+
+                                Button {
+                                    backupRows.removeAll { $0.id == row.id }
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(OpenUUTheme.textSecondary)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+
+                        Text(L10n.t("settings.backup_relays_hint"))
+                            .font(.caption2)
+                            .foregroundStyle(OpenUUTheme.textSecondary)
+                    }
                     Toggle(L10n.t("settings.public_fallback"), isOn: $enablePublicFallback)
                         .tint(OpenUUTheme.liveDot)
                     Toggle(L10n.t("settings.lan_only"), isOn: $lanOnly)
@@ -322,9 +417,24 @@ struct SettingsLogsSheet: View {
 
                     HStack {
                         Button(L10n.t("settings.save_wan")) {
+                            var cleanedBackups: [String] = []
+                            var tokenMap: [String: String] = [:]
+                            for r in backupRows {
+                                let u = r.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !u.isEmpty else { continue }
+                                if !cleanedBackups.contains(u) { cleanedBackups.append(u) }
+                                let t = r.token.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !t.isEmpty { tokenMap[u] = t }
+                            }
                             let cfg = WanConfigModel(
                                 coord_url: coordURL.trimmingCharacters(in: .whitespacesAndNewlines),
                                 relay_url: relayURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                                backup_relays: cleanedBackups,
+                                backup_relay_tokens: tokenMap,
+                                managed_backup_relays: managedBackupRelays,
+                                backup_relays_claimed: backupRelaysClaimed || !cleanedBackups.isEmpty,
+                                backup_relays_mute_auto_check: viewModel.wanConfig.backup_relays_mute_auto_check,
+                                backup_relays_last_check_ms: viewModel.wanConfig.backup_relays_last_check_ms,
                                 relay_auth_token: relayToken.trimmingCharacters(in: .whitespacesAndNewlines),
                                 enable_public_fallback: enablePublicFallback,
                                 allow_insecure_tls: allowInsecureTLS,
@@ -587,6 +697,10 @@ struct SettingsLogsSheet: View {
                 let cfg = viewModel.wanConfig
                 coordURL = cfg.coord_url
                 relayURL = cfg.relay_url
+                let toks = cfg.backup_relay_tokens ?? [:]
+                backupRows = (cfg.backup_relays ?? []).map { MobileBackupRelayRow(url: $0, token: toks[$0] ?? "") }
+                managedBackupRelays = cfg.managed_backup_relays ?? []
+                backupRelaysClaimed = cfg.backup_relays_claimed ?? false
                 relayToken = cfg.relay_auth_token ?? ""
                 enablePublicFallback = cfg.enable_public_fallback
                 allowInsecureTLS = cfg.allow_insecure_tls
@@ -594,6 +708,96 @@ struct SettingsLogsSheet: View {
                 lanOnly = cfg.lan_only ?? false
             }
         }
+    }
+}
+
+struct MobileBackupRelaysDiffSheet: View {
+    let currentRelays: [String]
+    let currentTokens: [String: String]
+    let proposedRelays: [String]
+    let proposedTokens: [String: String]
+    let onApply: () -> Void
+    let onCancel: () -> Void
+    let onMute: () -> Void
+
+    private static func shortTok(_ t: String?) -> String {
+        let s = (t ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return L10n.t("settings.backup_tok_none") }
+        return s.count <= 10 ? s : "\(s.prefix(6))••\(s.suffix(3))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.t("settings.backup_dlg_title"))
+                    .font(.headline)
+                    .foregroundStyle(OpenUUTheme.textPrimary)
+                Text(L10n.t("settings.backup_dlg_sub"))
+                    .font(.caption)
+                    .foregroundStyle(OpenUUTheme.textSecondary)
+            }
+
+            HStack(spacing: 10) {
+                diffCol(title: L10n.f("settings.backup_col_current", currentRelays.count), urls: currentRelays, toks: currentTokens)
+                diffCol(title: L10n.f("settings.backup_col_proposed", proposedRelays.count), urls: proposedRelays, toks: proposedTokens)
+            }
+
+            HStack(spacing: 10) {
+                Button(L10n.t("settings.backup_dlg_mute")) { onMute() }
+                    .font(.subheadline)
+                    .foregroundStyle(OpenUUTheme.textSecondary)
+                Spacer()
+                Button(L10n.t("settings.backup_dlg_cancel")) { onCancel() }
+                    .font(.subheadline)
+                    .foregroundStyle(OpenUUTheme.textSecondary)
+                Button(L10n.t("settings.backup_dlg_apply")) { onApply() }
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .background(OpenUUTheme.background.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func diffCol(title: String, urls: [String], toks: [String: String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OpenUUTheme.textSecondary)
+            ScrollView {
+                if urls.isEmpty {
+                    Text(L10n.t("settings.backup_empty"))
+                        .font(.caption)
+                        .foregroundStyle(OpenUUTheme.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 110)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(urls.enumerated()), id: \.offset) { _, u in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(u)
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(OpenUUTheme.textPrimary)
+                                    .lineLimit(1)
+                                Text(Self.shortTok(toks[u]))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(OpenUUTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(OpenUUTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+            .frame(maxHeight: 220)
+            .background(OpenUUTheme.surface.opacity(0.5))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 

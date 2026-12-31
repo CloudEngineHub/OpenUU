@@ -131,7 +131,7 @@ impl OpenUUTicket {
         // unregistered relay URL ahead of the Host's real home relay in `EndpointAddr`'s BTreeSet.
         let mut relay_urls: Vec<String> = ep_addr.relay_urls().map(|r| r.to_string()).collect();
         if relay_urls.is_empty() {
-            relay_urls = parse_custom_relay_urls(&identity.wan_config.relay_url)
+            relay_urls = effective_wan_relay_urls(&identity.wan_config)
                 .into_iter()
                 .map(|u| u.to_string())
                 .collect();
@@ -817,12 +817,107 @@ pub fn detect_local_network_env() -> LocalNetEnvSnapshot {
     snap
 }
 
+/// Normalizes a single relay entry (supporting full `http(s)://...` URLs as well as bare IPv4,
+/// `IPv4:port`, `[IPv6]`, `[IPv6]:port`, bare IPv6, and bare domain names).
+/// Bare IP literals default to `http://` (except `:443` -> `https://`) because domestic direct-IP
+/// relays typically operate without ICP-filed domain TLS certificates; bare domains default to `https://`.
+pub fn normalize_relay_entry_url(raw: &str) -> Option<RelayUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+        format!("http://[{v6}]")
+    } else if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        let scheme = if sa.port() == 443 { "https" } else { "http" };
+        format!("{scheme}://{sa}")
+    } else if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+        format!("http://{v4}")
+    } else {
+        let host_part = trimmed.split('/').next().unwrap_or(trimmed);
+        let is_ip_host = if let Some(bracketed) = host_part.strip_prefix('[') {
+            bracketed
+                .split(']')
+                .next()
+                .is_some_and(|h| h.parse::<Ipv6Addr>().is_ok())
+        } else {
+            host_part
+                .split(':')
+                .next()
+                .is_some_and(|h| h.parse::<Ipv4Addr>().is_ok())
+        };
+        let port_is_443 = host_part.rsplit_once(':').is_some_and(|(_, p)| p == "443");
+        let scheme = if is_ip_host && !port_is_443 {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{trimmed}")
+    };
+
+    let url = RelayUrl::from_str(&candidate).ok()?;
+    if cfg!(feature = "google-play") && matches!(url.scheme(), "http" | "ws") {
+        let is_local = url.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !is_local {
+            return None;
+        }
+    }
+    Some(url)
+}
+
 pub fn parse_custom_relay_urls(raw: &str) -> Vec<RelayUrl> {
-    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| RelayUrl::from_str(s).ok())
-        .collect()
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if let Some(u) = normalize_relay_entry_url(part) {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Returns all configured custom + backup relay URLs (`relay_url` followed by `backup_relays`),
+/// normalized and deduplicated in priority order.
+pub fn effective_wan_relay_urls(cfg: &crate::identity::WanConfig) -> Vec<RelayUrl> {
+    let mut out = parse_custom_relay_urls(&cfg.relay_url);
+    for entry in &cfg.backup_relays {
+        for u in parse_custom_relay_urls(entry) {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the independent Bearer auth token for `url`:
+/// - Backup relay entries use strictly their own per-row token in `cfg.backup_relay_tokens` (empty if none configured).
+/// - Primary `cfg.relay_url` entries use `cfg.relay_auth_token` (preventing primary tokens from leaking to other relays).
+pub fn token_for_relay_url<'a>(cfg: &'a crate::identity::WanConfig, url: &RelayUrl) -> &'a str {
+    let target = url.as_str();
+    if let Some((_, tok)) = cfg
+        .backup_relay_tokens
+        .iter()
+        .find(|(k, _)| crate::identity::WanConfig::canonical_relay_key(k) == target)
+    {
+        return tok.trim();
+    }
+    let is_primary = parse_custom_relay_urls(&cfg.relay_url)
+        .iter()
+        .any(|u| u == url);
+    if is_primary {
+        cfg.relay_auth_token.trim()
+    } else {
+        ""
+    }
 }
 
 pub(crate) fn loopback_only_relays(relays: &[RelayUrl], public_fallback: bool) -> bool {
@@ -978,7 +1073,7 @@ pub(crate) async fn diagnose_nat_type(
     endpoint: Option<Endpoint>,
 ) -> &'static str {
     if loopback_only_relays(
-        &parse_custom_relay_urls(&cfg.relay_url),
+        &effective_wan_relay_urls(cfg),
         cfg.enable_public_fallback,
     ) {
         return "unknown";
@@ -1200,6 +1295,10 @@ pub(crate) fn is_cloudflare_no_qad_relay(
     url: &RelayUrl,
     headers: Option<&reqwest::header::HeaderMap>,
 ) -> bool {
+    // Plain HTTP/WS relays never run TLS-based QUIC Address Discovery on UDP 7842.
+    if matches!(url.scheme(), "http" | "ws") {
+        return true;
+    }
     if let Some(hdrs) = headers {
         if hdrs.contains_key("cf-ray") {
             return true;
@@ -1293,12 +1392,11 @@ impl ServerCertVerifier for InsecureRelayTlsVerifier {
 }
 
 /// Concurrently probes custom `iroh-relay` URLs (`GET <relay>/ping`) with a short timeout,
-/// returning `RelayConfig`s for healthy relays (automatically disabling UDP 7842 QAD on Cloudflare
-/// Tunnel relays while preserving QAD on direct HK/VPS relays).
-async fn probe_reachable_relay_configs(
-    relays: &[RelayUrl],
+/// returning `RelayConfig`s for healthy relays (automatically disabling UDP 7842 QAD on plain-HTTP
+/// and Cloudflare Tunnel relays while preserving QAD on direct TLS HK/VPS relays).
+async fn probe_reachable_relay_entries(
+    relays: &[(RelayUrl, String)],
     allow_insecure_tls: bool,
-    auth_token: &str,
 ) -> Vec<RelayConfig> {
     if relays.is_empty() {
         return Vec::new();
@@ -1306,17 +1404,15 @@ async fn probe_reachable_relay_configs(
     let Ok(client) = build_http_client(allow_insecure_tls) else {
         return relays
             .iter()
-            .cloned()
-            .map(|u| build_relay_config(u, None, auth_token))
+            .map(|(u, tok)| build_relay_config(u.clone(), None, tok))
             .collect();
     };
 
-    let token_owned = auth_token.to_string();
     let mut handles = Vec::with_capacity(relays.len());
-    for url in relays {
+    for (url, tok) in relays {
         let client = client.clone();
         let relay_url = url.clone();
-        let tok = token_owned.clone();
+        let tok = tok.clone();
         handles.push(tokio::spawn(async move {
             let base = relay_url.to_string();
             let ping_url = format!("{}/ping", base.trim_end_matches('/'));
@@ -1350,7 +1446,9 @@ pub async fn probe_reachable_relays(
     relays: &[RelayUrl],
     allow_insecure_tls: bool,
 ) -> Vec<RelayUrl> {
-    probe_reachable_relay_configs(relays, allow_insecure_tls, "")
+    let entries: Vec<(RelayUrl, String)> =
+        relays.iter().cloned().map(|u| (u, String::new())).collect();
+    probe_reachable_relay_entries(&entries, allow_insecure_tls)
         .await
         .into_iter()
         .map(|c| c.url)
@@ -1426,8 +1524,11 @@ pub async fn bind_iroh_endpoint_with_port(
     init_crypto();
 
     let quic_cfg = wan_quic_config()?;
-    let custom_relays = parse_custom_relay_urls(&identity.wan_config.relay_url);
-    let relay_token = identity.wan_config.relay_auth_token.trim();
+    let custom_relays = effective_wan_relay_urls(&identity.wan_config);
+    let custom_relay_entries: Vec<(RelayUrl, String)> = custom_relays
+        .iter()
+        .map(|u| (u.clone(), token_for_relay_url(&identity.wan_config, u).to_string()))
+        .collect();
 
     // A strict custom endpoint uses its configured relays regardless of HTTP
     // health. Only wait for /ping when its result decides the fallback.
@@ -1446,16 +1547,15 @@ pub async fn bind_iroh_endpoint_with_port(
                 (Ipv4Addr::UNSPECIFIED, StunProbeOutcome::default()),
                 Vec::new(),
             )
-        } else if !custom_relays.is_empty()
+        } else if !custom_relay_entries.is_empty()
             && prefer_custom_relay_first
             && identity.wan_config.enable_public_fallback
         {
             tokio::join!(
                 probe(),
-                probe_reachable_relay_configs(
-                    &custom_relays,
+                probe_reachable_relay_entries(
+                    &custom_relay_entries,
                     identity.wan_config.allow_insecure_tls,
-                    relay_token,
                 )
             )
         } else {
@@ -1467,19 +1567,18 @@ pub async fn bind_iroh_endpoint_with_port(
             Endpoint::builder(presets::Minimal)
                 .clear_address_lookup()
                 .relay_mode(RelayMode::Disabled)
-        } else if !custom_relays.is_empty() && !identity.wan_config.enable_public_fallback {
-            // Strict private relay mode (e.g. Cloudflare Tunnel / Hong Kong self-hosted relay only, zero overseas n0 traffic)
-            let cfgs: Vec<RelayConfig> = custom_relays
+        } else if !custom_relay_entries.is_empty() && !identity.wan_config.enable_public_fallback {
+            // Strict private relay mode (e.g. Cloudflare Tunnel / Hong Kong / direct-IP relay only, zero overseas n0 traffic)
+            let cfgs: Vec<RelayConfig> = custom_relay_entries
                 .iter()
-                .cloned()
-                .map(|u| build_relay_config(u, None, relay_token))
+                .map(|(u, tok)| build_relay_config(u.clone(), None, tok))
                 .collect();
             Endpoint::builder(presets::Minimal)
                 .clear_address_lookup()
                 .relay_mode(RelayMode::Custom(RelayMap::from_iter(cfgs)))
-        } else if !custom_relays.is_empty() && prefer_custom_relay_first {
-            // True cascading fallback for Host: anchor on healthy custom relay(s) first;
-            // only fall back to overseas public n0 relays when every custom relay is unreachable.
+        } else if !custom_relay_entries.is_empty() && prefer_custom_relay_first {
+            // True cascading fallback for Host: anchor on healthy custom/backup relay(s) first;
+            // only fall back to overseas public n0 relays when every custom/backup relay is unreachable.
             if !healthy_custom_cfgs.is_empty() {
                 Endpoint::builder(presets::Minimal)
                     .clear_address_lookup()
@@ -1493,14 +1592,12 @@ pub async fn bind_iroh_endpoint_with_port(
                 }
                 b
             }
-        } else if !custom_relays.is_empty() {
-            // Client custom-relay-first mode: anchor strictly on configured custom relay(s)
-            // (e.g. 29ms Singapore openuu-relay.1kb.ren) instead of merging overseas n0 relays
-            // (which cause DNS failures on China Mobile 5G and cause iroh to pick US-West as home relay!).
-            let cfgs: Vec<RelayConfig> = custom_relays
+        } else if !custom_relay_entries.is_empty() {
+            // Client custom-relay-first mode: load primary + backup relays (with their per-node tokens)
+            // into RelayMap so iroh picks the fastest reachable node and authenticates automatically.
+            let cfgs: Vec<RelayConfig> = custom_relay_entries
                 .iter()
-                .cloned()
-                .map(|u| build_relay_config(u, None, relay_token))
+                .map(|(u, tok)| build_relay_config(u.clone(), None, tok))
                 .collect();
             let relay_map = RelayMap::from_iter(cfgs);
             Endpoint::builder(presets::Minimal)
@@ -2104,6 +2201,57 @@ pub async fn coord_resolve_batch(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordRelayPoolNode {
+    pub url: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub auth_token: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoordRelayPoolResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub relays: Vec<CoordRelayPoolNode>,
+}
+
+/// Fetches cloud-dispatched backup / direct-IP relay nodes from `<coord_url>/v1/relay-pool`.
+pub async fn coord_fetch_relay_pool(
+    coord_url: &str,
+    allow_insecure_tls: bool,
+) -> Result<CoordRelayPoolResp> {
+    let base = coord_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(OpenUUError::Wan("寻址服务地址为空".into()));
+    }
+    let client = build_http_client(allow_insecure_tls)?;
+    let url = format!("{base}/v1/relay-pool");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| OpenUUError::Wan(format!("拉取云端备用中继失败: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(OpenUUError::Wan(format!(
+            "寻址服务返回状态码 {}",
+            resp.status().as_u16()
+        )));
+    }
+    resp.json::<CoordRelayPoolResp>()
+        .await
+        .map_err(|e| OpenUUError::Wan(format!("解析云端备用中继列表失败: {e}")))
+}
+
 impl Default for CoordResolveResp {
     fn default() -> Self {
         Self {
@@ -2131,6 +2279,68 @@ mod tests {
         let client = build_http_client(true).unwrap();
         let error = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
         assert!(error.is_builder(), "must reject HTTP before connecting");
+    }
+
+    #[test]
+    fn bare_ip_and_backup_relay_pool_merge_cleanly() {
+        let bare = normalize_relay_entry_url("203.0.113.10").unwrap();
+        assert_eq!(bare.as_str(), "http://203.0.113.10/");
+        assert!(is_cloudflare_no_qad_relay(&bare, None));
+
+        let bare_port = normalize_relay_entry_url("203.0.113.10:3340").unwrap();
+        assert_eq!(bare_port.as_str(), "http://203.0.113.10:3340/");
+
+        let bare_tls_ip = normalize_relay_entry_url("203.0.113.10:443").unwrap();
+        assert_eq!(bare_tls_ip.as_str(), "https://203.0.113.10/");
+
+        let bare_domain = normalize_relay_entry_url("relay.example.net").unwrap();
+        assert_eq!(bare_domain.as_str(), "https://relay.example.net/");
+
+        let mut cfg = crate::identity::WanConfig::default();
+        cfg.backup_relays = vec!["10.20.30.40:3340".to_string()];
+        let open_backup = normalize_relay_entry_url("10.20.30.40:3340").unwrap();
+        // Unauthenticated backup relay must NOT leak primary relay's auth token
+        assert_eq!(token_for_relay_url(&cfg, &open_backup), "");
+
+        let added = cfg.merge_claimed_backup_relays(&[(
+            "http://203.0.113.10".to_string(),
+            "tok-cloud-1".to_string(),
+        )]);
+        assert_eq!(added, 1);
+        assert!(cfg.backup_relays_claimed);
+        assert_eq!(
+            cfg.backup_relays,
+            vec!["10.20.30.40:3340", "http://203.0.113.10"]
+        );
+        assert_eq!(
+            cfg.backup_relay_tokens.get("http://203.0.113.10").map(String::as_str),
+            Some("tok-cloud-1")
+        );
+        assert_eq!(token_for_relay_url(&cfg, &bare), "tok-cloud-1");
+        assert_eq!(token_for_relay_url(&cfg, &open_backup), "");
+
+        // Rotating cloud IP replaces retired cloud IP while keeping user's custom entry untouched
+        let added2 = cfg.merge_claimed_backup_relays(&[(
+            "http://121.40.50.60".to_string(),
+            "tok-cloud-2".to_string(),
+        )]);
+        assert_eq!(added2, 1);
+        assert_eq!(
+            cfg.backup_relays,
+            vec!["10.20.30.40:3340", "http://121.40.50.60"]
+        );
+        let urls: Vec<String> = effective_wan_relay_urls(&cfg)
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://openuu-relay.1kb.ren/",
+                "http://10.20.30.40:3340/",
+                "http://121.40.50.60/"
+            ]
+        );
     }
 
     #[test]

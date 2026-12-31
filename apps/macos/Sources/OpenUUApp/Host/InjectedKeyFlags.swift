@@ -28,12 +28,40 @@ enum InjectedKeyFlags {
         65, 67, 69, 75, 76, 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92
     ])
 
+    /// Navigation and deletion keys that never trigger macOS press-and-hold accent popups (`ApplePressAndHoldEnabled`)
+    /// and may arrive either as held keyDown streams or discrete mobile virtual-key tap repeats (`down+up` per tick).
+    private static let discreteRepeatNavigationKeyCodes: Set<CGKeyCode> = arrowKeyCodes.union([
+        51,  // Delete (Backspace)
+        117, // Forward Delete
+        115, 119, 116, 121 // Home, End, PageUp, PageDown
+    ])
+
     /// Pass `keyCode` only for real key presses. Text, mouse and modifier events must leave it `nil`.
     static func resolve(current: CGEventFlags, modifiers: CGEventFlags, keyCode: CGKeyCode? = nil) -> CGEventFlags {
         current
             .subtracting(managedFlags)
             .union(modifiers.intersection(commandModifiers))
             .union(intrinsicFlags(for: keyCode))
+    }
+
+    /// Computes `.keyboardEventAutorepeat` (`0` or `1`) for an injected `CGEvent`:
+    /// - When posting via `postToPid` (`useHIDTap == false`, used in Silent Mode), macOS AppKit / CGS drops
+    ///   `keyDown` events carrying `.keyboardEventAutorepeat == 1`, preventing held arrow / delete / space keys
+    ///   from repeating. Always keep `0` on `postToPid`.
+    /// - For navigation and delete keys (`Arrows`, `Backspace`, `Forward Delete`, `Home/End/PgUp/PgDn`), keep `0`
+    ///   even on `.cghidEventTap` so mobile virtual-keyboard hold repeats (`down+up` per tick) never carry
+    ///   `autorepeat == 1` after a prior `keyUp`.
+    static func autorepeatFieldValue(
+        isDown: Bool,
+        isRepeat: Bool,
+        useHIDTap: Bool,
+        keyCode: CGKeyCode
+    ) -> Int64 {
+        guard isDown, isRepeat, useHIDTap else { return 0 }
+        if discreteRepeatNavigationKeyCodes.contains(keyCode) {
+            return 0
+        }
+        return 1
     }
 
     private static func intrinsicFlags(for keyCode: CGKeyCode?) -> CGEventFlags {

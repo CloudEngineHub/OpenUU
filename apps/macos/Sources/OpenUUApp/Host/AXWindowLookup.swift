@@ -114,29 +114,68 @@ enum AXWindowLookup {
         return nil
     }
 
-    /// Returns `true` if `element` exposes native macOS window control buttons (close/minimize/zoom) or `AXDialog` subrole.
-    /// Note: Cross-platform toolkits like Qt (WeChat 4.0) report `kAXStandardWindowSubrole` even on borderless transient
-    /// floating popovers (such as the `352x136` inline sticker suggestion bar), so `AXStandardWindow` alone is NOT
-    /// sufficient to prove a floating-layer (`windowLayer > 0`) window is a standalone application window.
-    static func hasDialogOrWindowControls(_ element: AXUIElement) -> Bool {
-        var subroleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-           let subrole = subroleRef as? String,
-           subrole == (kAXDialogSubrole as String) {
-            return true
-        }
+    /// Returns `true` if `element` exposes at least one visibly laid-out native macOS window control button
+    /// (close, minimize, or zoom), filtering out hidden/zero-size/off-window AppKit stub buttons commonly exposed
+    /// by frameless Qt popups in WeChat 4.0 (e.g. `@` member picker `218x216`, avatar menus, search dropdowns).
+    static func hasVisibleWindowControls(_ element: AXUIElement) -> Bool {
+        let winFrame = frame(of: element)
         for attr in [
             kAXCloseButtonAttribute as CFString,
             kAXMinimizeButtonAttribute as CFString,
             kAXZoomButtonAttribute as CFString,
         ] {
             var btnRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, attr, &btnRef) == .success,
-               btnRef != nil {
+            guard AXUIElementCopyAttributeValue(element, attr, &btnRef) == .success,
+                  let raw = btnRef,
+                  CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+                continue
+            }
+            let btn = raw as! AXUIElement
+            if let btnFrame = frame(of: btn),
+               isCloseButtonFrameVisible(buttonFrame: btnFrame, windowFrame: winFrame) {
                 return true
             }
         }
         return false
+    }
+
+    /// Pure geometry/subrole policy used by `hasDialogOrWindowControls` and unit tests so frameless Qt popups
+    /// with `0x0` stub close buttons are never misclassified as standalone application windows.
+    static func isDialogOrControlledWindow(
+        hasVisibleControls: Bool,
+        subrole: String?,
+        windowFrame: CGRect?
+    ) -> Bool {
+        if hasVisibleControls {
+            return true
+        }
+        if subrole == (kAXDialogSubrole as String) {
+            if let f = windowFrame {
+                return f.width >= 360 && f.height >= 240
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` if `element` exposes visibly laid-out native macOS window control buttons (close/minimize/zoom)
+    /// or a standalone-sized `AXDialog` subrole.
+    /// Note: Cross-platform toolkits like Qt (WeChat 4.0) report `kAXStandardWindowSubrole` and attach `0x0` hidden
+    /// stub `kAXCloseButtonAttribute` elements even on borderless transient floating popovers (such as the `218x216`
+    /// `@` member picker, avatar context menus, and `352x136` sticker strip).
+    static func hasDialogOrWindowControls(_ element: AXUIElement) -> Bool {
+        if hasVisibleWindowControls(element) {
+            return true
+        }
+        var subroleRef: CFTypeRef?
+        let subrole = (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success)
+            ? (subroleRef as? String)
+            : nil
+        return isDialogOrControlledWindow(
+            hasVisibleControls: false,
+            subrole: subrole,
+            windowFrame: frame(of: element)
+        )
     }
 
     /// Distinguishes genuine interactive child/preview windows (even when pinned Always-on-Top at `windowLayer == 3`,

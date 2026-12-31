@@ -996,7 +996,10 @@ fun RemoteWorkspaceView(
                             composingPreview = imeComposingPreview,
                             stickyModifiers = stickyModifiers,
                             onToggleModifier = { viewModel.toggleStickyModifier(it) },
-                            onSendKeyTap = { code, mods, isRepeat -> viewModel.sendKeyTap(code, mods, isRepeat) },
+                            onClearStickyModifiers = { viewModel.clearStickyModifiersIfNeeded() },
+                            onSendKeyTap = { code, mods, isRepeat, preserveSticky ->
+                                viewModel.sendKeyTap(code, mods, isRepeat, preserveSticky)
+                            },
                             onToggleIme = toggleSystemImeOnly,
                             onCloseDock = {
                                 showAuxKeyPanel = false
@@ -5322,7 +5325,8 @@ private fun MacKeyboardAndImeDock(
     composingPreview: String,
     stickyModifiers: Int,
     onToggleModifier: (Int) -> Unit,
-    onSendKeyTap: (keyCode: Int, explicitModifiers: Int?, isRepeat: Boolean) -> Unit,
+    onClearStickyModifiers: () -> Unit,
+    onSendKeyTap: (keyCode: Int, explicitModifiers: Int?, isRepeat: Boolean, preserveSticky: Boolean) -> Unit,
     onToggleIme: () -> Unit,
     onCloseDock: () -> Unit
 ) {
@@ -5364,13 +5368,13 @@ private fun MacKeyboardAndImeDock(
                     label = "Esc",
                     modifier = Modifier.weight(1.05f),
                     height = 36.dp,
-                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.ESCAPE, null, rep) }
+                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.ESCAPE, null, rep, false) }
                 )
                 SimKeyCap(
                     label = "Tab",
                     modifier = Modifier.weight(1.05f),
                     height = 36.dp,
-                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.TAB, null, rep) }
+                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.TAB, null, rep, false) }
                 )
                 SimKeyCap(
                     label = "⌘",
@@ -5405,7 +5409,8 @@ private fun MacKeyboardAndImeDock(
                     repeatable = true,
                     modifier = Modifier.weight(1.05f),
                     height = 36.dp,
-                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DELETE, null, rep) }
+                    onRelease = onClearStickyModifiers,
+                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DELETE, null, rep, true) }
                 )
                 // Toggle system soft keyboard up/down
                 Surface(
@@ -5568,36 +5573,39 @@ private fun MacKeyboardAndImeDock(
                             SimKeyCap(
                                 label = "Esc",
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.ESCAPE, null, rep) }
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.ESCAPE, null, rep, false) }
                             )
                             SimKeyCap(
                                 label = "Tab",
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.TAB, null, rep) }
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.TAB, null, rep, false) }
                             )
                             SimKeyCap(
                                 label = tr("kbd.space"),
                                 repeatable = true,
                                 modifier = Modifier.weight(1.85f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.SPACE, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.SPACE, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "⌫",
                                 repeatable = true,
                                 modifier = Modifier.weight(1.1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DELETE, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DELETE, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "⌦",
                                 repeatable = true,
                                 modifier = Modifier.weight(0.95f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.FORWARD_DELETE, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.FORWARD_DELETE, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = tr("kbd.return"),
                                 emphasized = true,
                                 modifier = Modifier.weight(1.25f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.RETURN, null, rep) }
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.RETURN, null, rep, false) }
                             )
                         }
 
@@ -5637,25 +5645,27 @@ private fun MacKeyboardAndImeDock(
                             SimKeyCap(
                                 label = "Home",
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.HOME, null, rep) }
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.HOME, null, rep, false) }
                             )
                             SimKeyCap(
                                 label = "PgUp",
                                 repeatable = true,
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.PAGE_UP, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.PAGE_UP, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "↑",
                                 emphasized = true,
                                 repeatable = true,
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.UP, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.UP, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "End",
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.END, null, rep) }
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.END, null, rep, false) }
                             )
                         }
 
@@ -5668,52 +5678,56 @@ private fun MacKeyboardAndImeDock(
                                 label = "⌘C",
                                 subtitle = tr("kbd.copy"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.C, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.C, MacModifiers.COMMAND, false, false) }
                             )
                             SimKeyCap(
                                 label = "⌘V",
                                 subtitle = tr("kbd.paste"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.V, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.V, MacModifiers.COMMAND, false, false) }
                             )
                             SimKeyCap(
                                 label = "⌘X",
                                 subtitle = tr("kbd.cut"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.X, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.X, MacModifiers.COMMAND, false, false) }
                             )
                             SimKeyCap(
                                 label = "⌘Z",
                                 subtitle = tr("kbd.undo"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.Z, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.Z, MacModifiers.COMMAND, false, false) }
                             )
                             SimKeyCap(
                                 label = "PgDn",
                                 repeatable = true,
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.PAGE_DOWN, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.PAGE_DOWN, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "←",
                                 emphasized = true,
                                 repeatable = true,
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.LEFT, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.LEFT, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "↓",
                                 emphasized = true,
                                 repeatable = true,
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DOWN, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DOWN, null, rep, true) }
                             )
                             SimKeyCap(
                                 label = "→",
                                 emphasized = true,
                                 repeatable = true,
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.RIGHT, null, rep) }
+                                onRelease = onClearStickyModifiers,
+                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.RIGHT, null, rep, true) }
                             )
                         }
                     }
@@ -5729,7 +5743,7 @@ private fun MacKeyboardAndImeDock(
                                         label = item.keyHint,
                                         subtitle = tr(item.subtitleKey),
                                         modifier = Modifier.weight(1f),
-                                        onTrigger = { onSendKeyTap(item.keyCode, item.modifiers, false) }
+                                        onTrigger = { onSendKeyTap(item.keyCode, item.modifiers, false, false) }
                                     )
                                 }
                             }
@@ -5753,7 +5767,7 @@ private fun MacKeyboardAndImeDock(
                                 SimKeyCap(
                                     label = lbl,
                                     modifier = Modifier.weight(1f),
-                                    onTrigger = { onSendKeyTap(code, null, false) }
+                                    onTrigger = { onSendKeyTap(code, null, false, false) }
                                 )
                             }
                         }
@@ -5765,7 +5779,7 @@ private fun MacKeyboardAndImeDock(
                                 SimKeyCap(
                                     label = lbl,
                                     modifier = Modifier.weight(1f),
-                                    onTrigger = { onSendKeyTap(code, null, false) }
+                                    onTrigger = { onSendKeyTap(code, null, false, false) }
                                 )
                             }
                         }
@@ -5777,27 +5791,27 @@ private fun MacKeyboardAndImeDock(
                                 label = "⌘[",
                                 subtitle = tr("kbd.back"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.LEFT_BRACKET, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.LEFT_BRACKET, MacModifiers.COMMAND, false, false) }
                             )
                             SimKeyCap(
                                 label = "⌘]",
                                 subtitle = tr("kbd.forward"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.RIGHT_BRACKET, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.RIGHT_BRACKET, MacModifiers.COMMAND, false, false) }
                             )
                             SimKeyCap(
                                 label = "⌘⇧Z",
                                 subtitle = tr("kbd.redo"),
                                 modifier = Modifier.weight(1f),
                                 onTrigger = {
-                                    onSendKeyTap(MacKeyCodes.Z, MacModifiers.COMMAND or MacModifiers.SHIFT, false)
+                                    onSendKeyTap(MacKeyCodes.Z, MacModifiers.COMMAND or MacModifiers.SHIFT, false, false)
                                 }
                             )
                             SimKeyCap(
                                 label = "⌘Q",
                                 subtitle = tr("kbd.quit_app"),
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.Q, MacModifiers.COMMAND, false) }
+                                onTrigger = { onSendKeyTap(MacKeyCodes.Q, MacModifiers.COMMAND, false, false) }
                             )
                         }
                     }
@@ -5816,11 +5830,13 @@ private fun SimKeyCap(
     emphasized: Boolean = false,
     repeatable: Boolean = false,
     height: androidx.compose.ui.unit.Dp = 39.dp,
+    onRelease: (() -> Unit)? = null,
     onTrigger: (isRepeat: Boolean) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     val repeatScope = rememberCoroutineScope()
     val currentOnTrigger by rememberUpdatedState(onTrigger)
+    val currentOnRelease by rememberUpdatedState(onRelease)
     var isPressed by remember { mutableStateOf(false) }
 
     val bgColor = when {
@@ -5855,7 +5871,7 @@ private fun SimKeyCap(
                             delay(360L)
                             while (true) {
                                 currentOnTrigger(true)
-                                delay(62L)
+                                delay(55L)
                             }
                         }
                     } else {
@@ -5866,6 +5882,7 @@ private fun SimKeyCap(
                     } finally {
                         repeatJob?.cancel()
                         isPressed = false
+                        currentOnRelease?.invoke()
                     }
                 }
             },

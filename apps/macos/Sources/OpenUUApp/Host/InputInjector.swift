@@ -16,7 +16,9 @@ final class InputInjector: @unchecked Sendable {
     private var scrollRemainderY: Double = 0
     private var lastScrollWindowID: CGWindowID = 0
     private var windowContentInsets: [CGWindowID: CGPoint] = [:]
+    private var activePopoverWindowIDs: Set<CGWindowID> = []
     private let injectQueue = DispatchQueue(label: "ren.onekb.openuu.input", qos: .userInteractive)
+    private let dragOutExtractQueue = DispatchQueue(label: "ren.onekb.openuu.dragout-extract", qos: .userInitiated)
     private let privateEventSource = CGEventSource(stateID: .privateState)
     private var activeInjectedModifiers: CGEventFlags = []
     private var activeModifiersUsedHIDTap: Bool = false
@@ -28,10 +30,34 @@ final class InputInjector: @unchecked Sendable {
     private var isRemoteMouseButtonDown: Bool { remoteMouseButton != nil }
     private var lastMouseDownPostedAt: CFAbsoluteTime = 0
     private var lastMouseEventPoint: CGPoint?
+    private struct MultiClickHostAnchor {
+        let windowID: CGWindowID
+        let button: CGMouseButton
+        let point: CGPoint
+        var rawPressStart: CGPoint
+        var activeClickCount: Int64
+        var lastEventAt: CFAbsoluteTime
+    }
+    private var lastMultiClickAnchor: MultiClickHostAnchor?
+
+    /// Post-click cursor restore delay must strictly exceed macOS's `NSEvent.doubleClickInterval` (~500ms) so
+    /// silent-mode / Virtual Display cursor restoration never warps the cursor back into another part of the
+    /// target window mid-double-click (which zeroes Qt 6 / WeChat's `mousePressButton` and fires `mouseExited`).
+    static var postClickCursorRestoreDelayMs: Int {
+        let intervalSec = max(0.50, min(NSEvent.doubleClickInterval, 1.2))
+        return Int((intervalSec * 1000.0).rounded(.up)) + 80
+    }
+    static let multiClickCoalesceRadiusPt: CGFloat = 16.0
+    static let postClickHoverDeadzonePt: CGFloat = 12.0
     private var dragPasteboardBaselineCount: Int = 0
     private var dragOutEmittedForCurrentDrag: Bool = false
+    private var dragOutProbeScheduledForCurrentDrag: Bool = false
+    private var dragOutExtractInFlight: Bool = false
+    private var dragSessionGeneration: UInt64 = 0
     private var suppressedCmdWKeyUpWindowID: CGWindowID = 0
     private var lastHoverTime: CFAbsoluteTime = 0
+    private var lastDragCursorInspectTime: CFAbsoluteTime = 0
+    private var lastContinuousInputNotifyAt: CFAbsoluteTime = 0
     private var lastCursorKind: String = ""
     private var mouseClickInspectGen: UInt64 = 0
     private var isHostCursorRestored: Bool = false
@@ -75,6 +101,12 @@ final class InputInjector: @unchecked Sendable {
     func setContentInset(for windowID: CGWindowID, inset: CGPoint) {
         injectQueue.async { [weak self] in
             self?.windowContentInsets[windowID] = inset
+        }
+    }
+
+    func setActivePopoverWindowIDs(_ popoverIDs: Set<CGWindowID>) {
+        injectQueue.async { [weak self] in
+            self?.activePopoverWindowIDs = popoverIDs
         }
     }
 
@@ -142,7 +174,22 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
+    private func hasTrackedOnScreenPopover() -> Bool {
+        guard !activePopoverWindowIDs.isEmpty else { return false }
+        activePopoverWindowIDs = activePopoverWindowIDs.filter { AXWindowLookup.isWindowOnScreen($0) }
+        return !activePopoverWindowIDs.isEmpty
+    }
+
+    private func isKnownPopoverWindow(_ windowID: CGWindowID, windowLayer: Int) -> Bool {
+        if windowLayer > 25 { return true }
+        if windowID != 0 && activePopoverWindowIDs.contains(windowID) { return true }
+        return false
+    }
+
     private func targetAppHasOpenFloatingPopover() -> Bool {
+        if hasTrackedOnScreenPopover() {
+            return true
+        }
         guard targetPID != 0,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
@@ -161,9 +208,81 @@ final class InputInjector: @unchecked Sendable {
                 return rect.width >= 42 && rect.height >= 22 && (rect.width >= 50 || rect.height >= 36)
             }
             // Custom app popovers (e.g. WeChat emoji picker / sticker hover preview); exclude tiny idle
-            // placeholder overlays (~50x24pt) kept permanently on-screen at layer 3 by WeChat!
-            return rect.width >= 84 && rect.height >= 48
+            // placeholder overlays (~30x26pt content + ~48pt transparent Qt shadow = ~84x77pt uncropped)
+            // kept permanently on-screen at layer 3 by WeChat!
+            return rect.width >= 96 && rect.height >= 84
         }
+    }
+
+    private func shouldSuppressPostClickHoverMove(windowID: CGWindowID, point: CGPoint, now: CFAbsoluteTime) -> Bool {
+        guard let anchor = lastMultiClickAnchor, anchor.windowID == windowID else { return false }
+        let guardWindow = max(0.50, min(NSEvent.doubleClickInterval, 1.2))
+        if (now - anchor.lastEventAt) <= guardWindow {
+            if hypot(point.x - anchor.point.x, point.y - anchor.point.y) <= Self.postClickHoverDeadzonePt {
+                return true
+            }
+            lastMultiClickAnchor = nil
+        } else {
+            lastMultiClickAnchor = nil
+        }
+        return false
+    }
+
+    private func resolveMultiClickAdjustedPoint(
+        windowID: CGWindowID,
+        button: CGMouseButton,
+        type: Int32,
+        clickCount: Int64,
+        rawPoint: CGPoint
+    ) -> CGPoint {
+        let now = CFAbsoluteTimeGetCurrent()
+        let maxInterval = max(0.55, min(NSEvent.doubleClickInterval, 1.5) + 0.12)
+        if type == 1 {
+            if clickCount >= 2,
+               let anchor = lastMultiClickAnchor,
+               anchor.windowID == windowID,
+               anchor.button == button,
+               (now - anchor.lastEventAt) <= maxInterval,
+               hypot(rawPoint.x - anchor.point.x, rawPoint.y - anchor.point.y) <= Self.multiClickCoalesceRadiusPt {
+                lastMultiClickAnchor?.rawPressStart = rawPoint
+                lastMultiClickAnchor?.activeClickCount = clickCount
+                lastMultiClickAnchor?.lastEventAt = now
+                return anchor.point
+            }
+            lastMultiClickAnchor = MultiClickHostAnchor(
+                windowID: windowID,
+                button: button,
+                point: rawPoint,
+                rawPressStart: rawPoint,
+                activeClickCount: max(1, clickCount),
+                lastEventAt: now
+            )
+            return rawPoint
+        } else if type == 2 {
+            if let anchor = lastMultiClickAnchor,
+               anchor.windowID == windowID,
+               anchor.button == button,
+               (now - anchor.lastEventAt) <= maxInterval,
+               hypot(rawPoint.x - anchor.rawPressStart.x, rawPoint.y - anchor.rawPressStart.y) <= 4.0 {
+                lastMultiClickAnchor?.lastEventAt = now
+                return anchor.point
+            }
+            return rawPoint
+        } else if type == 3 {
+            if let anchor = lastMultiClickAnchor,
+               anchor.windowID == windowID,
+               anchor.button == button {
+                if hypot(rawPoint.x - anchor.rawPressStart.x, rawPoint.y - anchor.rawPressStart.y) <= 4.0 {
+                    if anchor.activeClickCount >= 2 {
+                        return anchor.point
+                    }
+                    return rawPoint
+                }
+                lastMultiClickAnchor = nil
+            }
+            return rawPoint
+        }
+        return rawPoint
     }
 
     private func scheduleHostCursorRestore(delayMs: Int = 25, forceEvenIfPopoverOpen: Bool = false) {
@@ -273,7 +392,11 @@ final class InputInjector: @unchecked Sendable {
         }
         remoteMouseButton = nil
         lastMouseEventPoint = nil
+        lastMultiClickAnchor = nil
         dragOutEmittedForCurrentDrag = false
+        dragOutProbeScheduledForCurrentDrag = false
+        dragOutExtractInFlight = false
+        dragSessionGeneration &+= 1
     }
 
     private func beginMousePress(_ button: CGMouseButton, at point: CGPoint) {
@@ -337,13 +460,34 @@ final class InputInjector: @unchecked Sendable {
     }
 
     private func processControlEvent(_ msg: ControlEventMessage) {
-        let isUserInput = msg.type == "mouse" || msg.type == "scroll" || msg.type == "key" || msg.type == "text_commit"
+        let isMouse = (msg.type == "mouse")
+        let mouseEventType = msg.event_type ?? 0
+        let isContinuousPointerMotion = isMouse && (mouseEventType == 0 || mouseEventType == 3)
+        let isMouseExited = isMouse && (mouseEventType == 4)
+        let isUserInput = !isMouseExited && (isMouse || msg.type == "scroll" || msg.type == "key" || msg.type == "text_commit")
         let inputWinID = UInt32(msg.window_id ?? targetWindowID)
-        if isUserInput {
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldNotifyInputWakeup: Bool
+        if !isUserInput {
+            shouldNotifyInputWakeup = false
+        } else if isContinuousPointerMotion {
+            // Throttle wakeup/probe callbacks during 120Hz hover/drag streams so `@MainActor` and `captureQueue`
+            // are not flooded with cancelled `SCScreenshotManager` work items while dragging inside a window.
+            if now - lastContinuousInputNotifyAt >= 0.18 {
+                lastContinuousInputNotifyAt = now
+                shouldNotifyInputWakeup = true
+            } else {
+                shouldNotifyInputWakeup = false
+            }
+        } else {
+            lastContinuousInputNotifyAt = now
+            shouldNotifyInputWakeup = true
+        }
+        if shouldNotifyInputWakeup {
             onUserInputActivity?()
         }
         defer {
-            if isUserInput {
+            if shouldNotifyInputWakeup {
                 onWindowUserInput?(inputWinID)
             }
         }
@@ -365,10 +509,16 @@ final class InputInjector: @unchecked Sendable {
         self.targetWindowID = effectiveWinID
         self.targetPID = resolved.pid
         self.fallbackFrame = resolved.frame
-        if msg.type == "mouse" && (msg.event_type == 1 || msg.event_type == 2 || msg.event_type == 3) ||
+        let isKnownPopover = isKnownPopoverWindow(effectiveWinID, windowLayer: resolved.layer)
+        // Do NOT trigger `onNormalWindowInteracted` (`syncAppWindows` AX queries) on 120Hz `event_type == 3`
+        // drag ticks: synchronous AX IPC queries against the target app's main thread mid-`CoreDrag` stall
+        // in-window drag target hit-testing (e.g. dragging an image from Conversation A to Conversation B in WeChat).
+        if (isMouse && (mouseEventType == 1 || mouseEventType == 2)) ||
             msg.type == "scroll" || msg.type == "key" || msg.type == "text_commit" {
-            let isInteractiveWindow = resolved.layer == 0 ||
+            let isInteractiveWindow = !isKnownPopover && (
+                resolved.layer == 0 ||
                 (resolved.layer <= 25 && resolved.frame.width >= 140 && resolved.frame.height >= 120)
+            )
             onNormalWindowInteracted?(isInteractiveWindow ? effectiveWinID : 0)
         }
         let inset = windowContentInsets[effectiveWinID] ?? .zero
@@ -553,12 +703,21 @@ final class InputInjector: @unchecked Sendable {
                 (flags.contains(.maskCommand) && (keyCode == 49 /* Space */ || keyCode == 48 /* Tab */)) ||
                 (flags.contains(.maskControl) && (keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126)) ||
                 (flags.contains(.maskCommand) && flags.contains(.maskShift) && (keyCode == 20 || keyCode == 21 || keyCode == 23))
+            let hasOpenPopover = isKnownPopover || targetAppHasOpenFloatingPopover()
+            let isPopoverNavigationKey =
+                keyCode == 53 /* Esc */ ||
+                keyCode == 125 /* Down */ ||
+                keyCode == 126 /* Up */ ||
+                keyCode == 36 /* Return */ ||
+                keyCode == 76 /* Keypad Enter */ ||
+                keyCode == 48 /* Tab */
             let requiresHIDTap =
                 isSystemGlobalShortcut ||
-                (keyCode == 53 && (isRemoteMouseButtonDown || targetAppHasOpenFloatingPopover()))
+                (keyCode == 53 && isRemoteMouseButtonDown) ||
+                (isPopoverNavigationKey && hasOpenPopover)
             let useHIDTap = !silentMode || requiresHIDTap
             if !useHIDTap {
-                if isDown && !isRepeat {
+                if isDown && !isRepeat && !hasOpenPopover {
                     ensureWindowFocusedInsideApp(
                         windowID: effectiveWinID,
                         pid: resolved.pid,
@@ -618,23 +777,28 @@ final class InputInjector: @unchecked Sendable {
         case "mouse":
             let type = msg.event_type ?? 0
             if type == 4 {
+                lastMultiClickAnchor = nil
                 if !targetAppHasOpenFloatingPopover() {
                     scheduleHostCursorRestore(delayMs: 15, forceEvenIfPopoverOpen: true)
                 }
                 return
             }
-            let point = CGPoint(
+            let rawPoint = CGPoint(
                 x: mainBounds.origin.x + CGFloat(msg.x ?? 0),
                 y: mainBounds.origin.y + CGFloat(msg.y ?? 0)
             )
+            let fullDesktopID = CGWindowID(MultiWindowCaptureManager.fullDesktopWindowID)
             if type == 0 {
                 let now = CFAbsoluteTimeGetCurrent()
+                if shouldSuppressPostClickHoverMove(windowID: fullDesktopID, point: rawPoint, now: now) {
+                    return
+                }
                 if now - lastHoverTime < 0.03 { return }
                 lastHoverTime = now
                 guard hoverCursorSync && !silentMode else { return }
-                CGWarpMouseCursorPosition(point)
+                CGWarpMouseCursorPosition(rawPoint)
                 CGAssociateMouseAndMouseCursorPosition(1)
-                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: rawPoint, mouseButton: .left) {
                     move.post(tap: .cghidEventTap)
                 }
                 inspectAndEmitCursorShape()
@@ -643,6 +807,13 @@ final class InputInjector: @unchecked Sendable {
             let button = msg.button ?? 0
             let clickCount = Int64(msg.click_count ?? 1)
             let cgButton: CGMouseButton = button == 1 ? .right : (button == 2 ? .center : .left)
+            let point = resolveMultiClickAdjustedPoint(
+                windowID: fullDesktopID,
+                button: cgButton,
+                type: type,
+                clickCount: clickCount,
+                rawPoint: rawPoint
+            )
             let cgType: CGEventType
             switch (type, cgButton) {
             case (0, _): cgType = .mouseMoved
@@ -662,12 +833,18 @@ final class InputInjector: @unchecked Sendable {
             if type == 1 {
                 beginMousePress(cgButton, at: point)
                 captureHostCursorBeforeWarp()
-                CGWarpMouseCursorPosition(point)
-                CGAssociateMouseAndMouseCursorPosition(1)
-                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: cgButton) {
-                    move.post(tap: .cghidEventTap)
+                let cursorAlreadyParkedAtClickPoint: Bool = {
+                    guard clickCount >= 2, let cur = CGEvent(source: nil)?.location else { return false }
+                    return hypot(cur.x - point.x, cur.y - point.y) <= 1.5
+                }()
+                if !cursorAlreadyParkedAtClickPoint {
+                    CGWarpMouseCursorPosition(point)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: cgButton) {
+                        move.post(tap: .cghidEventTap)
+                    }
+                    usleep(8_000)
                 }
-                usleep(8_000)
             } else if type == 3 {
                 pendingCursorRestore?.cancel()
                 pendingCursorRestore = nil
@@ -737,7 +914,7 @@ final class InputInjector: @unchecked Sendable {
                 } else {
                     inspectAndEmitCursorShape()
                 }
-                scheduleHostCursorRestore(delayMs: 180)
+                scheduleHostCursorRestore(delayMs: Self.postClickCursorRestoreDelayMs)
             }
 
         case "scroll":
@@ -970,7 +1147,7 @@ final class InputInjector: @unchecked Sendable {
         }
         for info in list {
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard layer >= 0 && layer <= 105 else { continue }
+            guard layer >= 0 && layer < 400 else { continue }
             if layer >= 20, let owner = info[kCGWindowOwnerName as String] as? String {
                 // macOS Notification Center / Control Center / Window Server / Dock maintain full-screen
                 // transparent click-through overlay layers (e.g. layer 20/23) that do not actually
@@ -1009,12 +1186,15 @@ final class InputInjector: @unchecked Sendable {
         let pid = targetPID
         let wasActive = NSRunningApplication(processIdentifier: pid)?.isActive ?? false
         let topAtPoint = clickPoint.flatMap { topmostWindowAtPoint($0) }
+        let isPopoverTarget = isKnownPopoverWindow(windowID, windowLayer: windowLayer)
 
-        // If the click point lands on an already-open floating popover/menu (layer > 0) of the target app,
-        // NEVER raise a layer-0 main window (doing so would dismiss the popover right before the click lands!).
-        if let top = topAtPoint, top.pid == pid, top.layer > 0 {
+        // If the click point lands on an already-open floating popover/menu (including layer-0 frameless Qt popups)
+        // of the target app, NEVER raise a layer-0 main window or set `kAXMainAttribute` on the transient popup
+        // (doing so dismisses the popover right before the click lands!).
+        if isPopoverTarget || (topAtPoint != nil && topAtPoint!.pid == pid && (topAtPoint!.layer > 0 || activePopoverWindowIDs.contains(topAtPoint!.windowID))) {
             if !wasActive {
-                AXWindowLookup.activateProcess(pid, windowID: top.windowID)
+                let focusID = topAtPoint?.pid == pid ? topAtPoint!.windowID : windowID
+                AXWindowLookup.activateProcess(pid, windowID: focusID)
                 return true
             }
             return false
@@ -1027,10 +1207,10 @@ final class InputInjector: @unchecked Sendable {
         }
 
         // For keyboard / text injection (`clickPoint == nil`), never re-raise a layer-0 main window over an open
-        // floating popover (e.g. WeChat inline sticker suggestion or Emoji Picker search field), and avoid redundant
-        // `kAXRaiseAction` calls on every keystroke when `windowID` already holds focus inside the active app.
+        // floating popover (e.g. WeChat `@` picker, inline sticker suggestion, or Emoji Picker search field), and avoid
+        // redundant `kAXRaiseAction` calls on every keystroke when `windowID` already holds focus inside the active app.
         if clickPoint == nil {
-            if windowLayer == 0 && (targetAppHasOpenFloatingPopover() || isFloatingPopoverFocusedInsideApp(pid: pid)) {
+            if isPopoverTarget || (windowLayer == 0 && (targetAppHasOpenFloatingPopover() || isFloatingPopoverFocusedInsideApp(pid: pid))) {
                 if !wasActive {
                     AXWindowLookup.activateProcess(pid)
                     return true
@@ -1048,7 +1228,8 @@ final class InputInjector: @unchecked Sendable {
 
         // Raise the exact AXWindow matching `windowID` (never blindly raising `windows[0]` when another windowID was clicked).
         var raisedWindow = false
-        if windowLayer <= 25,
+        if !isPopoverTarget,
+           windowLayer <= 25,
            let matched = AXWindowLookup.find(pid: pid, windowID: windowID, frame: rawFrame),
            (windowLayer == 0 || AXWindowLookup.isStandardOrDialogWindow(matched)) {
             AXUIElementSetAttributeValue(matched, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -1073,13 +1254,13 @@ final class InputInjector: @unchecked Sendable {
     /// Ensures `windowID` is the focused AX window inside `pid` (without stealing global foreground focus in `silentMode`)
     /// so `postToPid` keyboard events (`Esc`, `←/→`, `⌘C`, IME text) hit the right child/chat window rather than `windows[0]`.
     private func ensureWindowFocusedInsideApp(windowID: CGWindowID, pid: pid_t, rawFrame: CGRect, windowLayer: Int) {
-        guard windowID != 0, windowLayer <= 25 else { return }
+        guard windowID != 0, windowLayer <= 25, !isKnownPopoverWindow(windowID, windowLayer: windowLayer) else { return }
         if AXWindowLookup.focusedWindowID(pid: pid) == windowID {
             return
         }
-        // When an interactive floating popover of the same app (e.g. WeChat Emoji Picker search box) currently holds
-        // AX keyboard focus, keep focus on that popover instead of raising the layer-0 parent window (which would dismiss it).
-        if windowLayer == 0 && isFloatingPopoverFocusedInsideApp(pid: pid) {
+        // When an interactive floating popover of the same app (e.g. WeChat `@` picker or Emoji Picker search box)
+        // is open or holds AX keyboard focus, keep focus intact instead of raising the layer-0 parent window.
+        if windowLayer == 0 && (hasTrackedOnScreenPopover() || isFloatingPopoverFocusedInsideApp(pid: pid)) {
             return
         }
         if let matched = AXWindowLookup.find(pid: pid, windowID: windowID, frame: rawFrame),
@@ -1161,20 +1342,30 @@ final class InputInjector: @unchecked Sendable {
     ) {
         // Remote cursor exited the Client proxy window (type == 4).
         if type == 4 {
+            lastMultiClickAnchor = nil
             if !targetAppHasOpenFloatingPopover() {
                 scheduleHostCursorRestore(delayMs: 15, forceEvenIfPopoverOpen: true)
             }
             return
         }
 
+        let isPopoverTarget = isKnownPopoverWindow(windowID, windowLayer: windowLayer)
+
         // Handle hover moves (type == 0) for live cursor-shape sync AND floating popover hover tracking
-        // (e.g., hovering a sticker inside WeChat's emoji picker to pop up the animated sticker preview).
+        // (e.g., highlighting `@他` in WeChat's avatar menu, `@` member rows, or emoji sticker hover previews).
         if type == 0 {
             let now = CFAbsoluteTimeGetCurrent()
-            if now - lastHoverTime < 0.03 { return } // throttle to ~33Hz
+            let approxPoint = CGPoint(
+                x: rawFrame.origin.x + inset.x + relX,
+                y: rawFrame.origin.y + inset.y + relY
+            )
+            if shouldSuppressPostClickHoverMove(windowID: windowID, point: approxPoint, now: now) {
+                return
+            }
+            if now - lastHoverTime < (isPopoverTarget ? 0.016 : 0.03) { return }
             lastHoverTime = now
 
-            let hasOpenPopover = (windowLayer > 0) || targetAppHasOpenFloatingPopover()
+            let hasOpenPopover = isPopoverTarget || (windowLayer > 0) || targetAppHasOpenFloatingPopover()
             // When no floating popover is open, respect silentMode / Virtual Display cursor isolation so normal
             // mouse movements over the main window never pull the host user's physical cursor away.
             // As soon as a floating popover (like WeChat's emoji panel) IS open, we MUST warp & post `.mouseMoved`
@@ -1241,15 +1432,24 @@ final class InputInjector: @unchecked Sendable {
             relY: relY,
             allowRelocate: type == 1
         )
-        let clickPoint = prepared.point
+        let clickPoint = resolveMultiClickAdjustedPoint(
+            windowID: windowID,
+            button: cgButton,
+            type: type,
+            clickCount: clickCount,
+            rawPoint: prepared.point
+        )
 
         var dragDeltaX: Int64 = 0
         var dragDeltaY: Int64 = 0
 
         if type == 1 {
             beginMousePress(cgButton, at: clickPoint)
+            dragSessionGeneration &+= 1
             dragPasteboardBaselineCount = NSPasteboard(name: .drag).changeCount
             dragOutEmittedForCurrentDrag = false
+            dragOutProbeScheduledForCurrentDrag = false
+            dragOutExtractInFlight = false
             captureHostCursorBeforeWarp()
 
             let changedZOrder = bringTargetWindowToFront(
@@ -1265,7 +1465,8 @@ final class InputInjector: @unchecked Sendable {
             }
             if let topAfter = topmostWindowAtPoint(clickPoint), topAfter.pid != targetPID {
                 AXWindowLookup.activateProcess(targetPID, windowID: windowID)
-                if windowLayer <= 25,
+                if !isPopoverTarget,
+                   windowLayer <= 25,
                    let matched = AXWindowLookup.find(pid: targetPID, windowID: windowID, frame: prepared.rawFrame) {
                     AXWindowLookup.raise(matched)
                 }
@@ -1277,13 +1478,24 @@ final class InputInjector: @unchecked Sendable {
                     )
                 }
             }
-            // Teleport cursor across display boundaries (required on macOS for secondary/virtual displays!)
-            CGWarpMouseCursorPosition(clickPoint)
-            CGAssociateMouseAndMouseCursorPosition(1)
-            if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: clickPoint, mouseButton: cgButton) {
-                move.post(tap: .cghidEventTap)
+            // Teleport cursor across display boundaries (required on macOS for secondary/virtual displays!).
+            // On sequential multi-clicks (`clickCount >= 2`) where focus did not change and the cursor is already
+            // parked at `clickPoint`, skip the redundant `.mouseMoved` + 8-16ms settle sleep so Click 2 lands promptly.
+            let cursorAlreadyParkedAtClickPoint: Bool = {
+                guard clickCount >= 2, !changedZOrder, let cur = CGEvent(source: nil)?.location else { return false }
+                return hypot(cur.x - clickPoint.x, cur.y - clickPoint.y) <= 1.5
+            }()
+            if !cursorAlreadyParkedAtClickPoint {
+                CGWarpMouseCursorPosition(clickPoint)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: clickPoint, mouseButton: cgButton) {
+                    move.post(tap: .cghidEventTap)
+                }
+                // Give popovers/context menus (e.g. Qt QMenu / WeChat avatar right-click menu) a full 16ms 60Hz runloop
+                // turn after `.mouseMoved` so `activeAction` highlights the hovered menu item before `leftMouseDown` lands.
+                let preClickSettleUS: useconds_t = (isPopoverTarget || windowLayer > 0 || activeVirtualDisplayBounds() != nil) ? 16_000 : 8_000
+                usleep(preClickSettleUS)
             }
-            usleep(activeVirtualDisplayBounds() != nil ? 15_000 : 8_000)
         } else if type == 3 {
             pendingCursorRestore?.cancel()
             pendingCursorRestore = nil
@@ -1344,23 +1556,40 @@ final class InputInjector: @unchecked Sendable {
             releaseAllInjectedModifiers()
         }
 
-        // Detect when the remote app (e.g. WeChat) begins dragging file(s) or an image onto macOS's `.drag`
-        // pasteboard so we can proactively stream them to the Client for native drag-out to Client Desktop/Finder!
-        if type == 3, !dragOutEmittedForCurrentDrag {
-            checkDragPasteboardForDragOut()
-            // WeChat often populates `.drag` 15-150ms AFTER receiving `leftMouseDragged`; re-check shortly after
-            // so fast drags to the window edge never miss the pasteboard write!
-            injectQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
-                self?.checkDragPasteboardForDragOut()
+        // Detect when the remote app (e.g. WeChat) drags file(s) or an image toward the window border so we can
+        // stream them to the Client for native drag-out to Client Desktop/Finder without blocking `injectQueue`
+        // or flooding the QUIC uplink during purely internal drags (such as dragging an image from Conversation A
+        // to Conversation B inside WeChat).
+        if type == 3, cgButton == .left, !dragOutEmittedForCurrentDrag {
+            if Self.isApproachingWindowEdgeForDragOut(
+                relX: relX,
+                relY: relY,
+                contentSize: prepared.contentFrame.size,
+                deltaX: dragDeltaX,
+                deltaY: dragDeltaY
+            ) {
+                checkDragPasteboardForDragOut()
+                if !dragOutEmittedForCurrentDrag && !dragOutProbeScheduledForCurrentDrag {
+                    dragOutProbeScheduledForCurrentDrag = true
+                    let gen = dragSessionGeneration
+                    for delayMs in [35, 90, 180] {
+                        injectQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                            guard let self, self.dragSessionGeneration == gen else { return }
+                            self.checkDragPasteboardForDragOut()
+                        }
+                    }
+                }
             }
-            injectQueue.asyncAfter(deadline: .now() + .milliseconds(90)) { [weak self] in
-                self?.checkDragPasteboardForDragOut()
-            }
-            injectQueue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
-                self?.checkDragPasteboardForDragOut()
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastDragCursorInspectTime >= 0.065 {
+                lastDragCursorInspectTime = now
+                inspectAndEmitCursorShape()
             }
         } else if type == 2 {
+            dragSessionGeneration &+= 1
             dragOutEmittedForCurrentDrag = false
+            dragOutProbeScheduledForCurrentDrag = false
+            dragOutExtractInFlight = false
         }
 
         if type == 1 || type == 3 {
@@ -1378,9 +1607,9 @@ final class InputInjector: @unchecked Sendable {
             if cgButton == .left {
                 onWindowLeftClickReleased?(windowID, relX, relY, prepared.contentFrame.size)
             }
-            // Wait 180ms AFTER mouseUp so the target app finishes click/double-click dispatch and spawning any
-            // child window or popover before checking `targetAppHasOpenFloatingPopover()` and restoring the cursor.
-            scheduleHostCursorRestore(delayMs: 180)
+            // Wait past `NSEvent.doubleClickInterval` (~580ms) AFTER mouseUp before restoring the Host cursor so
+            // sequential double/triple clicks never experience an intermediate cursor warp back into the target window.
+            scheduleHostCursorRestore(delayMs: Self.postClickCursorRestoreDelayMs)
         }
     }
 
@@ -1430,6 +1659,9 @@ final class InputInjector: @unchecked Sendable {
             ("open_hand", .openHand),
             ("closed_hand", .closedHand),
             ("crosshair", .crosshair),
+            ("drag_copy", .dragCopy),
+            ("drag_link", .dragLink),
+            ("not_allowed", .operationNotAllowed),
             ("arrow", .arrow),
         ]
         for (name, cursor) in candidates {
@@ -1638,8 +1870,14 @@ final class InputInjector: @unchecked Sendable {
 
         if let ev = CGEvent(keyboardEventSource: privateEventSource, virtualKey: keyCode, keyDown: isDown) {
             Self.applyModifierFlags(cleanFlags, to: ev, keyCode: keyCode)
-            if isRepeat {
-                ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+            let autorepeat = InjectedKeyFlags.autorepeatFieldValue(
+                isDown: isDown,
+                isRepeat: isRepeat,
+                useHIDTap: useHIDTap,
+                keyCode: keyCode
+            )
+            if autorepeat != 0 {
+                ev.setIntegerValueField(.keyboardEventAutorepeat, value: autorepeat)
             }
             if useHIDTap {
                 ev.post(tap: .cghidEventTap)
@@ -1728,8 +1966,35 @@ final class InputInjector: @unchecked Sendable {
         return flags
     }
 
+    /// Returns `true` when a drag cursor is near (and not moving inward away from) any outer edge of `contentSize`,
+    /// arming drag-out pasteboard extraction before the pointer crosses out of the window while skipping extraction
+    /// and upload completely for internal drags (e.g. Conversation A -> Conversation B in WeChat).
+    static func isApproachingWindowEdgeForDragOut(
+        relX: CGFloat,
+        relY: CGFloat,
+        contentSize: CGSize,
+        deltaX: Int64,
+        deltaY: Int64
+    ) -> Bool {
+        let w = contentSize.width
+        let h = contentSize.height
+        guard w > 0, h > 0 else { return true }
+        // Always trigger when already clamped right against the border (`<= 4pt`).
+        if relX <= 4 || relY <= 4 || relX >= w - 4 || relY >= h - 4 {
+            return true
+        }
+        let sideMargin: CGFloat = min(56, w * 0.18)
+        let topMargin: CGFloat = min(44, h * 0.18)
+        let bottomMargin: CGFloat = min(56, h * 0.18)
+        if relX <= sideMargin && deltaX <= 0 { return true }
+        if relX >= w - sideMargin && deltaX >= 0 { return true }
+        if relY <= topMargin && deltaY <= 0 { return true }
+        if relY >= h - bottomMargin && deltaY >= 0 { return true }
+        return false
+    }
+
     private func checkDragPasteboardForDragOut() {
-        guard isRemoteMouseButtonDown, !dragOutEmittedForCurrentDrag else { return }
+        guard isRemoteMouseButtonDown, !dragOutEmittedForCurrentDrag, !dragOutExtractInFlight else { return }
         let dragPB = NSPasteboard(name: .drag)
         guard dragPB.changeCount != dragPasteboardBaselineCount else { return }
 
@@ -1741,22 +2006,46 @@ final class InputInjector: @unchecked Sendable {
             onDragOutFilesDetected?(regularFiles)
             return
         }
+
         // Fallback: some apps (e.g. WeChat image bubbles) put raw PNG/TIFF image bytes on `.drag` instead of a fileURL.
-        if let tempImgURL = Self.extractDraggedImageToTempFile(from: dragPB) {
-            dragOutEmittedForCurrentDrag = true
-            OpenUULogger.shared.info("DRAG", "detected raw image -> temp=\(tempImgURL.lastPathComponent)")
-            onDragOutFilesDetected?([tempImgURL])
+        // Snapshot the raw pasteboard data quickly and perform heavy TIFF->PNG compression + disk write off `injectQueue`
+        // so live `leftMouseDragged` events never stall behind image encoding!
+        let rawPNG = dragPB.data(forType: .png)
+        let rawTIFF = (rawPNG == nil || rawPNG?.isEmpty == true) ? dragPB.data(forType: .tiff) : nil
+        if (rawPNG != nil && !(rawPNG!.isEmpty)) || (rawTIFF != nil && !(rawTIFF!.isEmpty)) {
+            let gen = dragSessionGeneration
+            dragOutExtractInFlight = true
+            dragOutExtractQueue.async { [weak self] in
+                let tempImgURL = Self.encodeDraggedImageToTempFile(rawPNG: rawPNG, rawTIFF: rawTIFF)
+                guard let self else { return }
+                self.injectQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.dragOutExtractInFlight = false
+                    guard self.dragSessionGeneration == gen,
+                          self.isRemoteMouseButtonDown,
+                          !self.dragOutEmittedForCurrentDrag,
+                          let tempImgURL else {
+                        if let tempImgURL {
+                            try? FileManager.default.removeItem(at: tempImgURL)
+                        }
+                        return
+                    }
+                    self.dragOutEmittedForCurrentDrag = true
+                    OpenUULogger.shared.info("DRAG", "detected raw image -> temp=\(tempImgURL.lastPathComponent)")
+                    self.onDragOutFilesDetected?([tempImgURL])
+                }
+            }
             return
         }
         let typeNames = (dragPB.types ?? []).map(\.rawValue).joined(separator: ", ")
         OpenUULogger.shared.debug("DRAG", "dragPB changed count=\(dragPB.changeCount) no file/img types=[\(typeNames)]")
     }
 
-    private static func extractDraggedImageToTempFile(from pb: NSPasteboard) -> URL? {
+    private static func encodeDraggedImageToTempFile(rawPNG: Data?, rawTIFF: Data?) -> URL? {
         var pngData: Data?
-        if let rawPNG = pb.data(forType: .png), !rawPNG.isEmpty {
+        if let rawPNG, !rawPNG.isEmpty {
             pngData = rawPNG
-        } else if let rawTIFF = pb.data(forType: .tiff), !rawTIFF.isEmpty,
+        } else if let rawTIFF, !rawTIFF.isEmpty,
                   let rep = NSBitmapImageRep(data: rawTIFF),
                   let converted = rep.representation(using: .png, properties: [:]) {
             pngData = converted

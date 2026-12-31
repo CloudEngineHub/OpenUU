@@ -12,8 +12,9 @@ use std::sync::Arc;
 use async_channel::{Receiver, Sender};
 
 use crate::models::{
-    ControlEvent, DeviceProbeQuery, DiscoveredPeer, EncodedAudioPacket, EncodedVideoPacket,
-    IdentitySnapshot, RemoteAppSummary, WanConfigModel, WindowTopologyItem,
+    BackupRelaysDailyCheckResultModel, BackupRelaysFetchResultModel, ControlEvent,
+    DeviceProbeQuery, DiscoveredPeer, EncodedAudioPacket, EncodedVideoPacket, IdentitySnapshot,
+    RemoteAppSummary, WanConfigModel, WindowTopologyItem,
 };
 
 #[derive(Debug, Clone)]
@@ -197,7 +198,7 @@ impl CoreBridge {
         self.rx.clone()
     }
 
-    pub const PRERELEASE_TAG: &'static str = "";
+    pub const PRERELEASE_TAG: &'static str = "exp.1";
 
     pub fn core_version() -> String {
         let base = unsafe {
@@ -732,6 +733,53 @@ impl CoreBridge {
             return "{}".to_string();
         }
         rx.recv().await.unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub async fn fetch_backup_relays(&self) -> BackupRelaysFetchResultModel {
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+        let rc = unsafe {
+            openuu_core::ffi::openuu_fetch_backup_relays(
+                self.rt,
+                Some(on_oneshot_json_cb),
+                ctx,
+            )
+        };
+        if rc != 0 {
+            let _ = unsafe { Box::from_raw(ctx as *mut Sender<String>) };
+            return BackupRelaysFetchResultModel {
+                ok: false,
+                error: format!("FFI failed ({rc})"),
+                ..Default::default()
+            };
+        }
+        let raw = rx.recv().await.unwrap_or_default();
+        serde_json::from_str::<BackupRelaysFetchResultModel>(&raw).unwrap_or_else(|_| {
+            BackupRelaysFetchResultModel {
+                ok: false,
+                error: raw,
+                ..Default::default()
+            }
+        })
+    }
+
+    pub async fn check_backup_relays_daily(&self, force_now: bool) -> BackupRelaysDailyCheckResultModel {
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+        let rc = unsafe {
+            openuu_core::ffi::openuu_check_backup_relays_daily(
+                self.rt,
+                force_now,
+                Some(on_oneshot_json_cb),
+                ctx,
+            )
+        };
+        if rc != 0 {
+            let _ = unsafe { Box::from_raw(ctx as *mut Sender<String>) };
+            return BackupRelaysDailyCheckResultModel::default();
+        }
+        let raw = rx.recv().await.unwrap_or_default();
+        serde_json::from_str::<BackupRelaysDailyCheckResultModel>(&raw).unwrap_or_default()
     }
 }
 

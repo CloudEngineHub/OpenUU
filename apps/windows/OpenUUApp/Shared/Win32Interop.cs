@@ -388,6 +388,111 @@ public static class Win32Interop
     [DllImport("user32.dll")]
     internal static extern uint GetClipboardSequenceNumber();
 
+    internal const uint CF_DIB = 8;
+    internal const uint CF_UNICODETEXT = 13;
+    internal const uint CF_HDROP = 15;
+    internal const uint GMEM_MOVEABLE = 0x0002;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    internal static extern uint RegisterClipboardFormatW(string lpszFormat);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern IntPtr GlobalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern UIntPtr GlobalSize(IntPtr hMem);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    internal static extern uint DragQueryFileW(IntPtr hDrop, uint iFile, StringBuilder? lpszFile, uint cch);
+
+    internal static bool TryOpenClipboardWithRetry(int maxAttempts = 4, int retryDelayMs = 8)
+    {
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            if (OpenClipboard(IntPtr.Zero))
+                return true;
+            if (attempt + 1 < maxAttempts)
+                Thread.Sleep(retryDelayMs);
+        }
+        return false;
+    }
+
+    internal static unsafe bool TrySetClipboardUnicodeText(string text)
+    {
+        if (!TryOpenClipboardWithRetry())
+            return false;
+        try
+        {
+            if (!EmptyClipboard())
+                return false;
+
+            nuint byteCount = (nuint)((text.Length + 1) * sizeof(char));
+            IntPtr hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)byteCount);
+            if (hGlobal == IntPtr.Zero)
+                return false;
+
+            IntPtr locked = GlobalLock(hGlobal);
+            if (locked == IntPtr.Zero)
+            {
+                GlobalFree(hGlobal);
+                return false;
+            }
+            try
+            {
+                var dst = new Span<char>((void*)locked, text.Length + 1);
+                text.AsSpan().CopyTo(dst);
+                dst[text.Length] = '\0';
+            }
+            finally
+            {
+                GlobalUnlock(hGlobal);
+            }
+
+            if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
+            {
+                GlobalFree(hGlobal);
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
     [DllImport("dwmapi.dll")]
     internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 

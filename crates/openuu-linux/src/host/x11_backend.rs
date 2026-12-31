@@ -455,7 +455,13 @@ impl X11HostBackend {
         let _ = g.conn.flush();
     }
 
-    pub fn inject_key(&self, cg_keycode: u32, is_down: bool, wire_modifiers: u32) {
+    pub fn inject_key(
+        &self,
+        cg_keycode: u32,
+        is_down: bool,
+        is_repeat: bool,
+        wire_modifiers: u32,
+    ) {
         let Some(x_kc) = cg_keycode_to_x11_keycode(cg_keycode) else {
             return;
         };
@@ -479,6 +485,13 @@ impl X11HostBackend {
             }
             if meta {
                 let _ = g.conn.xtest_fake_input(2, 133, x11rb::CURRENT_TIME, g.root, 0, 0, 0);
+            }
+            if is_repeat {
+                // Xorg ignores duplicate XTest KeyPress on an already-pressed keycode; release `x_kc`
+                // first (while keeping active modifiers held) so every repeat tick produces a KeyPress.
+                let _ = g
+                    .conn
+                    .xtest_fake_input(3, x_kc, x11rb::CURRENT_TIME, g.root, 0, 0, 0);
             }
         }
 

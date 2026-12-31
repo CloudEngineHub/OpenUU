@@ -21,6 +21,70 @@ const LOCKOUT_MS = 5 * 60 * 1000;         // 5 minutes
 const UNIFIED_ERR_MSG = "设备代码不存在或访问密码错误";
 const RATE_LIMIT_MSG = "尝试次数过多，请稍后再试";
 
+const DEFAULT_BACKUP_RELAYS = [];
+
+function sanitizeRelayPoolItems(items) {
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of items) {
+    const entry = typeof raw === "string" ? { url: raw } : (raw && typeof raw === "object" ? raw : null);
+    if (!entry) continue;
+    const url = String(entry.url || "").trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      url,
+      region: String(entry.region || "").trim(),
+      label: String(entry.label || "").trim(),
+      auth_token: String(entry.auth_token ?? "").trim(),
+    });
+  }
+  return out;
+}
+
+async function handleRelayPool(env) {
+  let relays = null;
+  let updatedAtMs = Date.now();
+
+  if (typeof env?.OPENUU_RELAY_POOL_JSON === "string" && env.OPENUU_RELAY_POOL_JSON.trim()) {
+    try {
+      const parsed = JSON.parse(env.OPENUU_RELAY_POOL_JSON);
+      const list = sanitizeRelayPoolItems(Array.isArray(parsed) ? parsed : parsed?.relays);
+      if (list.length > 0) relays = list;
+    } catch {
+      // Ignore malformed env override and fall back to D1 / defaults
+    }
+  }
+
+  if (!relays && env?.DB) {
+    try {
+      await ensureSchema(env.DB);
+      const row = await env.DB
+        .prepare("SELECT payload_json, updated_at_ms FROM worker_kv_cache WHERE cache_key = 'relay_pool_v1'")
+        .first();
+      if (row?.payload_json) {
+        const parsed = JSON.parse(row.payload_json);
+        const list = sanitizeRelayPoolItems(Array.isArray(parsed) ? parsed : parsed?.relays);
+        if (list.length > 0) {
+          relays = list;
+          if (Number(row.updated_at_ms) > 0) updatedAtMs = Number(row.updated_at_ms);
+        }
+      }
+    } catch {
+      // Fall back to built-in backup relay list
+    }
+  }
+
+  const finalRelays = relays || DEFAULT_BACKUP_RELAYS;
+  return jsonResponse({
+    ok: true,
+    version: 1,
+    updated_at_ms: updatedAtMs,
+    relays: finalRelays,
+  });
+}
+
 let schemaInitialized = false;
 
 async function ensureSchema(db) {
@@ -747,7 +811,7 @@ async function handleDownloadProxy(request, subpath) {
   const ghUrl = `https://github.com/onekb/OpenUU/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
 
   const reqHeaders = new Headers({
-    "User-Agent": "OpenUU-Coord-Worker/0.13.1",
+    "User-Agent": "OpenUU-Coord-Worker/0.14.0",
   });
   for (const h of ["range", "if-none-match", "if-modified-since"]) {
     const val = request.headers.get(h);
@@ -1687,7 +1751,7 @@ async function handleLatestRelease(request, reqUrl, env, ctx) {
     const upstream = await fetch(ghUrl, {
       headers: {
         Accept: "application/vnd.github+json",
-        "User-Agent": "OpenUU-Coord-Worker/0.13.1",
+        "User-Agent": "OpenUU-Coord-Worker/0.14.0",
       },
       cf: {
         cacheEverything: !forceRefresh,
@@ -1811,6 +1875,13 @@ export default {
 
     if (request.method === "GET" && path === "/health") {
       return handleHealth(env);
+    }
+
+    if (
+      (request.method === "GET" || request.method === "POST") &&
+      (path === "/v1/relay-pool" || path === "/v1/relay-pool/claim")
+    ) {
+      return handleRelayPool(env);
     }
 
     if (request.method === "GET" && path === "/v1/latest-release") {

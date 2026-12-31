@@ -227,6 +227,95 @@ fun MainScreen(
             onDismiss = { viewModel.updater.setShowUpdateDialog(false) }
         )
     }
+
+    val backupProposal = viewModel.pendingBackupRelayProposal.collectAsState().value
+    if (!BuildConfig.OPENUU_PLAY && backupProposal != null) {
+        val curCfg = viewModel.identity.collectAsState().value.wanConfig
+        val propCfg = backupProposal.first
+        val tokNoneLabel = tr("settings.backup_tok_none")
+        fun shortTok(raw: String?): String {
+            val s = raw?.trim().orEmpty()
+            if (s.isEmpty()) return tokNoneLabel
+            return if (s.length <= 10) s else "${s.take(6)}••${s.takeLast(3)}"
+        }
+        androidx.compose.ui.window.Dialog(onDismissRequest = { viewModel.dismissPendingBackupRelayProposal() }) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = SurfaceElevated,
+                border = BorderStroke(0.5.dp, BorderHairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(tr("settings.backup_dlg_title"), color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(tr("settings.backup_dlg_sub"), color = TextSecondary, fontSize = 12.sp)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        @Composable
+                        fun ColCard(title: String, urls: List<String>, toks: Map<String, String>, modifier: Modifier) {
+                            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(title, color = TextSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 120.dp, max = 210.dp)
+                                        .verticalScroll(rememberScrollState())
+                                        .background(SurfaceCard, RoundedCornerShape(9.dp))
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (urls.isEmpty()) {
+                                        Text(tr("settings.backup_empty"), color = TextSecondary, fontSize = 11.5.sp)
+                                    } else {
+                                        urls.forEach { u ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(SurfaceElevated, RoundedCornerShape(7.dp))
+                                                    .padding(7.dp)
+                                            ) {
+                                                Text(u, color = TextPrimary, fontSize = 11.5.sp, maxLines = 1)
+                                                Text(shortTok(toks[u]), color = TextSecondary, fontSize = 10.sp, maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ColCard(tr("settings.backup_col_current", curCfg.backupRelays.size), curCfg.backupRelays, curCfg.backupRelayTokens, Modifier.weight(1f))
+                        ColCard(tr("settings.backup_col_proposed", propCfg.backupRelays.size), propCfg.backupRelays, propCfg.backupRelayTokens, Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = { viewModel.muteBackupRelayDailyChecks() }) {
+                            Text(tr("settings.backup_dlg_mute"), color = TextSecondary, fontSize = 12.sp)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = { viewModel.dismissPendingBackupRelayProposal() }) {
+                                Text(tr("settings.backup_dlg_cancel"), color = TextSecondary, fontSize = 12.5.sp)
+                            }
+                            Button(
+                                onClick = { viewModel.applyPendingBackupRelayProposal() },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TextPrimary, contentColor = BgObsidian)
+                            ) {
+                                Text(tr("settings.backup_dlg_apply"), fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1550,19 +1639,30 @@ private fun SettingsAndLogsSheet(
     onDismiss: () -> Unit
 ) {
     val identity by viewModel.identity.collectAsState()
+    val isFetchingBackups by viewModel.isFetchingBackupRelays.collectAsState()
     val logs by viewModel.logs.collectAsState()
     val streamQualityPreset by viewModel.streamQualityPreset.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var coordUrl by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.coordUrl) }
     var relayUrl by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.relayUrl) }
+    var backupRelayRows by remember(identity.wanConfig) {
+        mutableStateOf(
+            identity.wanConfig.backupRelays.map { u ->
+                u to (identity.wanConfig.backupRelayTokens[u] ?: "")
+            }
+        )
+    }
+    var managedBackupRelays by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.managedBackupRelays) }
+    var backupRelaysClaimed by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.backupRelaysClaimed) }
     var relayAuthToken by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.relayAuthToken) }
     var enablePublicFallback by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.enablePublicFallback) }
     var allowInsecureTls by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.allowInsecureTls) }
     var allowCrossSubnetLan by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.allowCrossSubnetLan) }
     var lanOnly by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.lanOnly) }
-    val invalidEndpoints = BuildConfig.OPENUU_PLAY && remember(coordUrl, relayUrl) {
-        val config = WanConfig(coordUrl = coordUrl, relayUrl = relayUrl)
+    val invalidEndpoints = BuildConfig.OPENUU_PLAY && remember(coordUrl, relayUrl, backupRelayRows) {
+        val cleaned = backupRelayRows.map { it.first.trim() }.filter { it.isNotEmpty() }
+        val config = WanConfig(coordUrl = coordUrl, relayUrl = relayUrl, backupRelays = cleaned)
         config != config.forPlay()
     }
     var savedFeedback by remember { mutableStateOf(false) }
@@ -2196,24 +2296,135 @@ private fun SettingsAndLogsSheet(
                     modifier = Modifier.fillMaxWidth(),
                     colors = industrialTextFieldColors()
                 )
-                OutlinedTextField(
-                    value = relayUrl,
-                    onValueChange = { relayUrl = it; savedFeedback = false },
-                    label = { Text("Relay URL") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(9.dp),
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = industrialTextFieldColors()
-                )
-                OutlinedTextField(
-                    value = relayAuthToken,
-                    onValueChange = { relayAuthToken = it; savedFeedback = false },
-                    label = { Text(tr("settings.relay_token")) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(9.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = industrialTextFieldColors()
-                )
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = relayUrl,
+                        onValueChange = { relayUrl = it; savedFeedback = false },
+                        label = { Text("Relay URL") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(9.dp),
+                        modifier = Modifier.weight(1.05f),
+                        colors = industrialTextFieldColors()
+                    )
+                    OutlinedTextField(
+                        value = relayAuthToken,
+                        onValueChange = { relayAuthToken = it; savedFeedback = false },
+                        label = { Text(tr("settings.inline_token_ph")) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(9.dp),
+                        modifier = Modifier.weight(0.95f),
+                        colors = industrialTextFieldColors()
+                    )
+                }
+                if (!BuildConfig.OPENUU_PLAY) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(tr("settings.backup_relays"), style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = {
+                                    backupRelayRows = backupRelayRows + ("" to "")
+                                    savedFeedback = false
+                                }) {
+                                    Text(tr("settings.add_backup_relay"), fontSize = 12.sp)
+                                }
+                                TextButton(
+                                    enabled = !isFetchingBackups,
+                                    onClick = {
+                                        val cleaned = ArrayList<String>()
+                                        val tokMap = LinkedHashMap<String, String>()
+                                        backupRelayRows.forEach { (uRaw, tRaw) ->
+                                            val u = uRaw.trim()
+                                            if (u.isNotEmpty()) {
+                                                if (u !in cleaned) cleaned.add(u)
+                                                val t = tRaw.trim()
+                                                if (t.isNotEmpty()) tokMap[u] = t
+                                            }
+                                        }
+                                        val draft = WanConfig(
+                                            coordUrl = coordUrl.trim(),
+                                            relayUrl = relayUrl.trim(),
+                                            backupRelays = cleaned,
+                                            backupRelayTokens = tokMap,
+                                            managedBackupRelays = managedBackupRelays,
+                                            backupRelaysClaimed = backupRelaysClaimed,
+                                            backupRelaysMuteAutoCheck = false,
+                                            backupRelaysLastCheckMs = identity.wanConfig.backupRelaysLastCheckMs,
+                                            relayAuthToken = relayAuthToken.trim(),
+                                            enablePublicFallback = enablePublicFallback,
+                                            allowInsecureTls = allowInsecureTls,
+                                            allowCrossSubnetLan = allowCrossSubnetLan,
+                                            lanOnly = lanOnly
+                                        )
+                                        viewModel.fetchLatestBackupRelays(draft) { updatedCfg ->
+                                            if (updatedCfg != null) {
+                                                backupRelayRows = updatedCfg.backupRelays.map { u ->
+                                                    u to (updatedCfg.backupRelayTokens[u] ?: "")
+                                                }
+                                                managedBackupRelays = updatedCfg.managedBackupRelays
+                                                backupRelaysClaimed = true
+                                                savedFeedback = true
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        if (isFetchingBackups) tr("settings.fetching_backup_relays")
+                                        else tr("settings.fetch_backup_relays"),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                        backupRelayRows.forEachIndexed { idx, (itemUrl, itemTok) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = itemUrl,
+                                    onValueChange = { next ->
+                                        backupRelayRows = backupRelayRows.toMutableList().also { it[idx] = next to itemTok }
+                                        savedFeedback = false
+                                    },
+                                    placeholder = { Text(tr("settings.backup_relay_ph"), fontSize = 12.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(9.dp),
+                                    modifier = Modifier.weight(1.05f),
+                                    colors = industrialTextFieldColors()
+                                )
+                                OutlinedTextField(
+                                    value = itemTok,
+                                    onValueChange = { nextTok ->
+                                        backupRelayRows = backupRelayRows.toMutableList().also { it[idx] = itemUrl to nextTok }
+                                        savedFeedback = false
+                                    },
+                                    placeholder = { Text(tr("settings.inline_token_ph"), fontSize = 12.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(9.dp),
+                                    modifier = Modifier.weight(0.95f),
+                                    colors = industrialTextFieldColors()
+                                )
+                                TextButton(onClick = {
+                                    backupRelayRows = backupRelayRows.toMutableList().also { it.removeAt(idx) }
+                                    savedFeedback = false
+                                }) {
+                                    Text("−", fontSize = 18.sp, color = TextSecondary)
+                                }
+                            }
+                        }
+                        Text(tr("settings.backup_relays_hint"), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2277,10 +2488,26 @@ private fun SettingsAndLogsSheet(
                 Button(
                     enabled = !invalidEndpoints,
                     onClick = {
+                        val cleanedBackups = ArrayList<String>()
+                        val tokenMap = LinkedHashMap<String, String>()
+                        backupRelayRows.forEach { (uRaw, tRaw) ->
+                            val u = uRaw.trim()
+                            if (u.isNotEmpty()) {
+                                if (u !in cleanedBackups) cleanedBackups.add(u)
+                                val t = tRaw.trim()
+                                if (t.isNotEmpty()) tokenMap[u] = t
+                            }
+                        }
                         viewModel.saveWanConfig(
                             WanConfig(
                                 coordUrl = coordUrl.trim(),
                                 relayUrl = relayUrl.trim(),
+                                backupRelays = cleanedBackups,
+                                backupRelayTokens = tokenMap,
+                                managedBackupRelays = managedBackupRelays,
+                                backupRelaysClaimed = backupRelaysClaimed || cleanedBackups.isNotEmpty(),
+                                backupRelaysMuteAutoCheck = identity.wanConfig.backupRelaysMuteAutoCheck,
+                                backupRelaysLastCheckMs = identity.wanConfig.backupRelaysLastCheckMs,
                                 relayAuthToken = relayAuthToken.trim(),
                                 enablePublicFallback = enablePublicFallback,
                                 allowInsecureTls = !BuildConfig.OPENUU_PLAY && allowInsecureTls,

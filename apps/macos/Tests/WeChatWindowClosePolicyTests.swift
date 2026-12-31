@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -91,11 +92,17 @@ struct WeChatWindowClosePolicyTests {
         )
         check(dNoSibling == .init(shouldTryEscFirst: false, forbidNativeClose: false), "single WeChat window without sibling must not be intercepted")
 
-        // 6. Close button geometry visibility guard.
+        // 6. Close button geometry visibility guard & frameless Qt popup classification guard.
         let win = CGRect(x: 100, y: 100, width: 825, height: 944)
         check(AXWindowLookup.isCloseButtonFrameVisible(buttonFrame: CGRect(x: 112, y: 112, width: 14, height: 14), windowFrame: win), "normal traffic-light close button must be visible")
         check(!AXWindowLookup.isCloseButtonFrameVisible(buttonFrame: CGRect(x: 112, y: 112, width: 0, height: 0), windowFrame: win), "zero-size hidden close button must be rejected")
         check(!AXWindowLookup.isCloseButtonFrameVisible(buttonFrame: CGRect(x: -100, y: -100, width: 14, height: 14), windowFrame: win), "off-window hidden close button must be rejected")
+
+        let atPickerFrame = CGRect(x: 420, y: 520, width: 218, height: 216)
+        check(!AXWindowLookup.isDialogOrControlledWindow(hasVisibleControls: false, subrole: kAXStandardWindowSubrole as String, windowFrame: atPickerFrame), "frameless 218x216 @ picker without visible buttons must not count as controlled window")
+        check(!AXWindowLookup.isDialogOrControlledWindow(hasVisibleControls: false, subrole: kAXDialogSubrole as String, windowFrame: atPickerFrame), "compact 218x216 popup reporting AXDialog without visible buttons must not count as standalone dialog")
+        check(AXWindowLookup.isDialogOrControlledWindow(hasVisibleControls: true, subrole: kAXStandardWindowSubrole as String, windowFrame: CGRect(x: 0, y: 0, width: 232, height: 322)), "small window with real visible traffic lights must count as controlled window")
+        check(AXWindowLookup.isDialogOrControlledWindow(hasVisibleControls: false, subrole: kAXDialogSubrole as String, windowFrame: CGRect(x: 200, y: 200, width: 744, height: 560)), "744x560 WeChat forward modal dialog must count as dialog window")
 
         print("PASS WeChatWindowClosePolicyTests")
     }

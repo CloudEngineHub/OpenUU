@@ -1159,14 +1159,76 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         }
     }
 
-    private func sendTopologySpec(for item: WindowTopologyItem, to appKey: String) {
-        let myArea = item.width * item.height
-        let isOverlayPreview = (item.kind == 2) && knownWindows.values.contains { other in
-            other.window_id != item.window_id &&
-            other.kind == 2 &&
-            other.parent_window_id == item.parent_window_id &&
-            (other.width * other.height) > myArea + 100
+    /// Returns `true` ONLY for small non-interactive hover preview overlays (such as WeChat's ~`88x88..136x136`
+    /// animated sticker preview floating over the open `>= 260x220` Emoji Picker) or tiny `< 42x22` (`< 50x36`)
+    /// shadow-cropped idle badges/tooltips (e.g. WeChat's `30x26` layer-3 placeholder), never disabling mouse events
+    /// on genuine context menus, submenus, or `@` member pickers.
+    nonisolated static func isNonInteractiveHoverPreview(
+        item: WindowTopologyItem,
+        among siblings: some Sequence<WindowTopologyItem>
+    ) -> Bool {
+        guard item.kind == 2 else { return false }
+        if item.width < 42 || item.height < 22 || (item.width < 50 && item.height < 36) {
+            return true
         }
+        guard item.width <= 190,
+              item.height <= 190,
+              abs(item.width - item.height) <= 44 else {
+            return false
+        }
+        let myArea = item.width * item.height
+        let itemRect = CGRect(
+            x: CGFloat(item.rel_x),
+            y: CGFloat(item.rel_y),
+            width: CGFloat(item.width),
+            height: CGFloat(item.height)
+        )
+        return siblings.contains { other in
+            guard other.window_id != item.window_id,
+                  other.kind == 2,
+                  other.parent_window_id == item.parent_window_id,
+                  other.width >= 260,
+                  other.height >= 220,
+                  (other.width * other.height) > myArea * 2.5 else {
+                return false
+            }
+            let otherRect = CGRect(
+                x: CGFloat(other.rel_x),
+                y: CGFloat(other.rel_y),
+                width: CGFloat(other.width),
+                height: CGFloat(other.height)
+            ).insetBy(dx: -36, dy: -36)
+            return otherRect.intersects(itemRect)
+        }
+    }
+
+    /// Defensively normalizes compact borderless strips/menus/popovers (e.g. WeChat 4.0 `@` member picker `218x216`,
+    /// multi-item avatar right-click menus, and inline sticker bar `352x136`) to `kind = 2` even when an older
+    /// remote Host misreported them as `kind = 1`, preventing a separate Dock proxy window + HoverTitlebar overlay.
+    nonisolated static func normalizedRemoteTopologyItems(_ rawRemoteWindows: [WindowTopologyItem]) -> [WindowTopologyItem] {
+        rawRemoteWindows.map { item in
+            if item.kind == 1,
+               item.parent_window_id != 0,
+               (item.icon_png_b64 ?? "").isEmpty,
+               (item.width < 270 || item.height < 230) {
+                return WindowTopologyItem(
+                    window_id: item.window_id,
+                    parent_window_id: item.parent_window_id,
+                    kind: 2,
+                    rel_x: item.rel_x,
+                    rel_y: item.rel_y,
+                    width: item.width,
+                    height: item.height,
+                    title: item.title,
+                    icon_png_b64: nil
+                )
+            }
+            return item
+        }
+    }
+
+    private func sendTopologySpec(for item: WindowTopologyItem, to appKey: String) {
+        let isOverlayPreview = Self.isNonInteractiveHoverPreview(item: item, among: knownWindows.values)
         let hostOffset = Float((sessionIndex % 5) * 48)
         let winOffset = Float((nextCascadeSlot % 8) * 32)
         let spec = ParentToProxyWindowSpec(
@@ -1189,28 +1251,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
 
     private func reconcileRemoteWindows(_ rawRemoteWindows: [WindowTopologyItem]) {
-        // Defensively normalize compact floating strips/popovers (e.g. WeChat 4.0 multi-sticker suggestion bar `352x136`)
-        // to `kind = 2` even if an older remote Host misreported them as `kind = 1`, preventing the Client from spawning
-        // a separate Dock proxy process and stealing foreground focus mid-IME composition.
-        let remoteWindows: [WindowTopologyItem] = rawRemoteWindows.map { item in
-            if item.kind == 1,
-               item.parent_window_id != 0,
-               (item.icon_png_b64 ?? "").isEmpty,
-               (item.width < 200 || item.height < 200) {
-                return WindowTopologyItem(
-                    window_id: item.window_id,
-                    parent_window_id: item.parent_window_id,
-                    kind: 2,
-                    rel_x: item.rel_x,
-                    rel_y: item.rel_y,
-                    width: item.width,
-                    height: item.height,
-                    title: item.title,
-                    icon_png_b64: nil
-                )
-            }
-            return item
-        }
+        let remoteWindows = Self.normalizedRemoteTopologyItems(rawRemoteWindows)
         let activeIDs = Set(remoteWindows.map(\.window_id))
         locallyClosedWindows = locallyClosedWindows.intersection(activeIDs)
 

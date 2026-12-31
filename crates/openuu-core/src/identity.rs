@@ -52,6 +52,26 @@ pub struct WanConfig {
     /// Self-hosted / Cloudflare-Tunnel iroh-relay URL(s), comma-separated (defaults to "https://openuu-relay.1kb.ren").
     #[serde(default = "default_relay_url")]
     pub relay_url: String,
+    /// Additional backup / direct-IP relay nodes (cloud-claimed or user-entered), in priority order after `relay_url`.
+    #[serde(default)]
+    pub backup_relays: Vec<String>,
+    /// Subset of `backup_relays` managed/claimed from `<coord_url>/v1/relay-pool`, allowing cloud refreshes
+    /// to swap out retired cloud IPs without overwriting user-entered custom entries.
+    #[serde(default)]
+    pub managed_backup_relays: Vec<String>,
+    /// Optional per-relay Bearer tokens keyed by canonical relay string, populated by `/v1/relay-pool`.
+    #[serde(default)]
+    pub backup_relay_tokens: HashMap<String, String>,
+    /// Whether first-use automatic claim of cloud backup relays has completed for this profile.
+    #[serde(default)]
+    pub backup_relays_claimed: bool,
+    /// When true ("不再提醒"), suppresses automatic daily backup-relay checks until the user
+    /// manually clicks "获取最新备用" (`openuu_fetch_backup_relays`).
+    #[serde(default)]
+    pub backup_relays_mute_auto_check: bool,
+    /// Epoch timestamp (ms) of the last automatic daily backup-relay check or manual fetch.
+    #[serde(default)]
+    pub backup_relays_last_check_ms: u64,
     /// Optional Bearer token sent to private `relay_url` (`Authorization: Bearer <token>`).
     #[serde(default = "default_relay_auth_token", deserialize_with = "deserialize_null_string")]
     pub relay_auth_token: String,
@@ -80,6 +100,12 @@ impl Default for WanConfig {
         Self {
             coord_url: DEFAULT_COORD_URL.to_string(),
             relay_url: DEFAULT_RELAY_URL.to_string(),
+            backup_relays: Vec::new(),
+            managed_backup_relays: Vec::new(),
+            backup_relay_tokens: HashMap::new(),
+            backup_relays_claimed: false,
+            backup_relays_mute_auto_check: false,
+            backup_relays_last_check_ms: 0,
             relay_auth_token: default_relay_auth_token(),
             enable_public_fallback: true,
             allow_insecure_tls: false,
@@ -87,6 +113,179 @@ impl Default for WanConfig {
             allow_cross_subnet_lan: false,
             lan_only: false,
         }
+    }
+}
+
+impl WanConfig {
+    /// Canonical string key for deduplicating backup relay entries while preserving clean display strings.
+    pub fn canonical_relay_key(raw: &str) -> String {
+        crate::wan::normalize_relay_entry_url(raw)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw.trim().trim_end_matches('/').to_ascii_lowercase())
+    }
+
+    pub fn sanitize_backup_relays(&mut self) {
+        let mut clean = Vec::with_capacity(self.backup_relays.len());
+        let mut seen = Vec::with_capacity(self.backup_relays.len());
+        for raw in &self.backup_relays {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = Self::canonical_relay_key(trimmed);
+            if !seen.contains(&key) {
+                seen.push(key);
+                clean.push(trimmed.to_string());
+            }
+        }
+        // Re-key `backup_relay_tokens` to match the exact trimmed strings in `clean`
+        let mut normalized_tokens = HashMap::new();
+        for (k, v) in &self.backup_relay_tokens {
+            let tok = v.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let ck = Self::canonical_relay_key(k);
+            if let Some(display_url) = clean.iter().find(|u| Self::canonical_relay_key(u) == ck) {
+                normalized_tokens.insert(display_url.clone(), tok.to_string());
+            }
+        }
+        self.backup_relays = clean;
+        self.backup_relay_tokens = normalized_tokens;
+        self.managed_backup_relays
+            .retain(|m| seen.contains(&Self::canonical_relay_key(m)));
+    }
+
+    /// Merges cloud-dispatched backup relays `(url, auth_token)` from `/v1/relay-pool`:
+    /// - Removes retired entries that came from a previous cloud claim (`managed_backup_relays`) and are no longer dispatched
+    /// - Preserves 100% of user-entered custom entries and their per-row tokens
+    /// - Appends any newly dispatched cloud backup relays and updates per-node `backup_relay_tokens`
+    /// Returns the number of newly added entries.
+    pub fn merge_claimed_backup_relays(&mut self, claimed: &[(String, String)]) -> usize {
+        self.sanitize_backup_relays();
+
+        let mut next_managed: Vec<String> = Vec::new();
+        let mut next_managed_keys: Vec<String> = Vec::new();
+        let mut next_tokens_by_key: HashMap<String, String> = HashMap::new();
+
+        for (raw_url, raw_tok) in claimed {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() || crate::wan::normalize_relay_entry_url(trimmed).is_none() {
+                continue;
+            }
+            let key = Self::canonical_relay_key(trimmed);
+            if !next_managed_keys.contains(&key) {
+                next_managed_keys.push(key.clone());
+                next_managed.push(trimmed.to_string());
+            }
+            let tok = raw_tok.trim();
+            if !tok.is_empty() {
+                next_tokens_by_key.insert(key, tok.to_string());
+            }
+        }
+
+        let old_managed_keys: Vec<String> = self
+            .managed_backup_relays
+            .iter()
+            .map(|s| Self::canonical_relay_key(s))
+            .collect();
+
+        // Keep user-entered entries, plus any previously managed entries still present in `next_managed`
+        let mut merged: Vec<String> = Vec::new();
+        let mut merged_keys: Vec<String> = Vec::new();
+        for existing in &self.backup_relays {
+            let key = Self::canonical_relay_key(existing);
+            let was_managed = old_managed_keys.contains(&key);
+            if was_managed && !next_managed_keys.contains(&key) {
+                continue;
+            }
+            if !merged_keys.contains(&key) {
+                merged_keys.push(key);
+                merged.push(existing.clone());
+            }
+        }
+
+        let mut added = 0usize;
+        for item in &next_managed {
+            let key = Self::canonical_relay_key(item);
+            if !merged_keys.contains(&key) {
+                merged_keys.push(key);
+                merged.push(item.clone());
+                added += 1;
+            }
+        }
+
+        // Build clean `backup_relay_tokens` keyed by exact display string in `merged`
+        let mut rebuilt_tokens: HashMap<String, String> = HashMap::new();
+        for display_url in &merged {
+            let ck = Self::canonical_relay_key(display_url);
+            if let Some(cloud_tok) = next_tokens_by_key.get(&ck) {
+                rebuilt_tokens.insert(display_url.clone(), cloud_tok.clone());
+            } else if !old_managed_keys.contains(&ck) {
+                if let Some((_, existing_tok)) = self
+                    .backup_relay_tokens
+                    .iter()
+                    .find(|(k, _)| Self::canonical_relay_key(k) == ck)
+                {
+                    if !existing_tok.trim().is_empty() {
+                        rebuilt_tokens.insert(display_url.clone(), existing_tok.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        self.backup_relays = merged;
+        self.backup_relay_tokens = rebuilt_tokens;
+        self.managed_backup_relays = next_managed;
+        self.backup_relays_claimed = true;
+        added
+    }
+
+    /// Computes a non-mutating preview of merging `claimed` cloud backup relays into `self`,
+    /// returning `(preview_config, has_effective_diff)`.
+    /// `has_effective_diff` is true iff the resulting backup relay URL list or any per-node
+    /// auth token differs from `self` (ignoring user-added custom entries that remain unchanged).
+    pub fn preview_claimed_backup_relays(&self, claimed: &[(String, String)]) -> (Self, bool) {
+        let mut current_norm = self.clone();
+        current_norm.sanitize_backup_relays();
+
+        let mut preview = current_norm.clone();
+        preview.merge_claimed_backup_relays(claimed);
+
+        let cur_keys: Vec<String> = current_norm
+            .backup_relays
+            .iter()
+            .map(|u| Self::canonical_relay_key(u))
+            .collect();
+        let next_keys: Vec<String> = preview
+            .backup_relays
+            .iter()
+            .map(|u| Self::canonical_relay_key(u))
+            .collect();
+        if cur_keys != next_keys {
+            return (preview, true);
+        }
+
+        for (cur_u, next_u) in current_norm
+            .backup_relays
+            .iter()
+            .zip(preview.backup_relays.iter())
+        {
+            let cur_tok = current_norm
+                .backup_relay_tokens
+                .get(cur_u)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let next_tok = preview
+                .backup_relay_tokens
+                .get(next_u)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if cur_tok != next_tok {
+                return (preview, true);
+            }
+        }
+        (preview, false)
     }
 }
 

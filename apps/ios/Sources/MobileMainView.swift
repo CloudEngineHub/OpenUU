@@ -117,6 +117,25 @@ struct MobileMainView: View {
             .sheet(isPresented: $showGlobalSettingsSheet) {
                 SettingsLogsSheet(viewModel: viewModel)
             }
+            .sheet(
+                isPresented: Binding(
+                    get: { viewModel.pendingBackupRelayProposal != nil },
+                    set: { if !$0 { viewModel.pendingBackupRelayProposal = nil } }
+                )
+            ) {
+                if let prop = viewModel.pendingBackupRelayProposal {
+                    MobileBackupRelaysDiffSheet(
+                        currentRelays: viewModel.wanConfig.backup_relays ?? [],
+                        currentTokens: viewModel.wanConfig.backup_relay_tokens ?? [:],
+                        proposedRelays: prop.config.backup_relays ?? [],
+                        proposedTokens: prop.config.backup_relay_tokens ?? [:],
+                        onApply: { viewModel.applyPendingBackupRelayProposal() },
+                        onCancel: { viewModel.pendingBackupRelayProposal = nil },
+                        onMute: { viewModel.muteBackupRelayDailyChecks() }
+                    )
+                    .presentationDetents([.medium, .large])
+                }
+            }
             #if !OPENUU_APP_STORE
             .sheet(isPresented: $viewModel.updater.showingUpdateSheet) {
                 MobileUpdateSheet(updater: viewModel.updater)

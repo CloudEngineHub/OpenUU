@@ -110,6 +110,18 @@ pub struct WanConfigModel {
     pub coord_url: String,
     #[serde(default = "default_relay_url")]
     pub relay_url: String,
+    #[serde(default)]
+    pub backup_relays: Vec<String>,
+    #[serde(default)]
+    pub backup_relay_tokens: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub managed_backup_relays: Vec<String>,
+    #[serde(default)]
+    pub backup_relays_claimed: bool,
+    #[serde(default)]
+    pub backup_relays_mute_auto_check: bool,
+    #[serde(default)]
+    pub backup_relays_last_check_ms: u64,
     #[serde(default = "default_relay_token")]
     pub relay_auth_token: String,
     #[serde(default = "default_true")]
@@ -142,6 +154,12 @@ impl Default for WanConfigModel {
         Self {
             coord_url: default_coord_url(),
             relay_url: default_relay_url(),
+            backup_relays: Vec::new(),
+            backup_relay_tokens: std::collections::HashMap::new(),
+            managed_backup_relays: Vec::new(),
+            backup_relays_claimed: false,
+            backup_relays_mute_auto_check: false,
+            backup_relays_last_check_ms: 0,
             relay_auth_token: default_relay_token(),
             enable_public_fallback: true,
             allow_insecure_tls: false,
@@ -150,6 +168,58 @@ impl Default for WanConfigModel {
             lan_only: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupRelaysFetchResultModel {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub added: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub backup_relays: Vec<String>,
+    #[serde(default)]
+    pub backup_relay_tokens: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub managed_backup_relays: Vec<String>,
+    #[serde(default)]
+    pub backup_relays_claimed: bool,
+    #[serde(default)]
+    pub backup_relays_mute_auto_check: bool,
+    #[serde(default)]
+    pub backup_relays_last_check_ms: u64,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupRelaysDailyCheckResultModel {
+    #[serde(default)]
+    pub checked: bool,
+    #[serde(default)]
+    pub auto_claimed: bool,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub current_relays: Vec<String>,
+    #[serde(default)]
+    pub current_tokens: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub cloud_relays: Vec<String>,
+    #[serde(default)]
+    pub proposed_relays: Vec<String>,
+    #[serde(default)]
+    pub proposed_tokens: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub proposed_managed_relays: Vec<String>,
+    #[serde(default)]
+    pub last_check_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

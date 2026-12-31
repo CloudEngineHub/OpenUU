@@ -691,9 +691,60 @@ async fn resolve_batch_handler(
     Ok(Json(CoordResolveBatchResp { items }))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayPoolNode {
+    url: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    auth_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayPoolResp {
+    ok: bool,
+    version: u32,
+    updated_at_ms: u64,
+    relays: Vec<RelayPoolNode>,
+}
+
+async fn relay_pool_handler() -> Json<RelayPoolResp> {
+    let default_token = env::var("OPENUU_RELAY_AUTH_TOKEN")
+        .unwrap_or_else(|_| "openuu-public-relay-fair-use".to_string());
+    let raw = env::var("OPENUU_RELAY_POOL").unwrap_or_default();
+    let mut relays = Vec::new();
+    for item in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !relays.iter().any(|r: &RelayPoolNode| r.url == trimmed) {
+            relays.push(RelayPoolNode {
+                url: trimmed.to_string(),
+                region: String::new(),
+                label: String::new(),
+                auth_token: default_token.clone(),
+            });
+        }
+    }
+    Json(RelayPoolResp {
+        ok: true,
+        version: 1,
+        updated_at_ms: now_epoch_ms(),
+        relays,
+    })
+}
+
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route(
+            "/v1/relay-pool",
+            get(relay_pool_handler).post(relay_pool_handler),
+        )
+        .route(
+            "/v1/relay-pool/claim",
+            get(relay_pool_handler).post(relay_pool_handler),
+        )
         .route("/v1/register", post(register_handler))
         .route("/v1/resolve-batch", post(resolve_batch_handler))
         .route("/v1/resolve-endpoint/{ep}", get(resolve_endpoint_handler))

@@ -35,11 +35,12 @@ const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CONCURRENT_HOST_HANDSHAKES: usize = 32;
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 use crate::wan::{
-    bind_iroh_endpoint_with_port, compute_pin_proof_hex, coord_register_heartbeat,
-    coord_resolve_batch, coord_resolve_code, coord_resolve_endpoint, is_lan_or_private_ip,
-    local_private_ipv4s, parse_custom_relay_urls, probe_host_refresh,
-    shares_ipv4_lan_subnet, BatchProbeQueryItem, OpenUUTicket, PinRateLimiter, StunProbeOutcome,
-    DEFAULT_IROH_HOST_PORT, RATE_LIMIT_ERR, TICKET_PREFIX, UNIFIED_AUTH_OR_CODE_ERR,
+    bind_iroh_endpoint_with_port, compute_pin_proof_hex, coord_fetch_relay_pool,
+    coord_register_heartbeat, coord_resolve_batch, coord_resolve_code, coord_resolve_endpoint,
+    effective_wan_relay_urls, is_lan_or_private_ip, local_private_ipv4s, probe_host_refresh,
+    shares_ipv4_lan_subnet, token_for_relay_url, BatchProbeQueryItem, OpenUUTicket, PinRateLimiter,
+    StunProbeOutcome, DEFAULT_IROH_HOST_PORT, RATE_LIMIT_ERR, TICKET_PREFIX,
+    UNIFIED_AUTH_OR_CODE_ERR,
 };
 
 pub type OpenUUControlCallback = extern "C" fn(*mut c_void, *const c_char);
@@ -90,7 +91,7 @@ static SHARED_IROH_STATES: OnceLock<Mutex<HashMap<PathBuf, Arc<SharedIrohState>>
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RelayBindKey {
-    relay_url: String,
+    relays_and_tokens: Vec<(String, String)>,
     relay_auth_token: String,
     enable_public_fallback: bool,
     allow_insecure_tls: bool,
@@ -99,8 +100,15 @@ struct RelayBindKey {
 
 impl RelayBindKey {
     fn from_wan(cfg: &WanConfig) -> Self {
+        let relays_and_tokens = effective_wan_relay_urls(cfg)
+            .into_iter()
+            .map(|u| {
+                let tok = token_for_relay_url(cfg, &u).to_string();
+                (u.to_string(), tok)
+            })
+            .collect();
         Self {
-            relay_url: cfg.relay_url.trim().to_string(),
+            relays_and_tokens,
             relay_auth_token: cfg.relay_auth_token.trim().to_string(),
             enable_public_fallback: cfg.enable_public_fallback,
             allow_insecure_tls: cfg.allow_insecure_tls,
@@ -117,7 +125,7 @@ const BACKGROUND_IDLE_IROH_GRACE: Duration = Duration::from_secs(60);
 fn host_refresh_allowed(cfg: &WanConfig, pinned: bool) -> bool {
     (!pinned || cfg.allow_direct_interface)
         && !crate::wan::loopback_only_relays(
-            &parse_custom_relay_urls(&cfg.relay_url),
+            &effective_wan_relay_urls(cfg),
             cfg.enable_public_fallback,
         )
 }
@@ -228,6 +236,7 @@ impl SharedIrohEntry {
 struct SharedIrohState {
     entry: Mutex<Option<SharedIrohEntry>>,
     init_lock: tokio::sync::Mutex<()>,
+    claim_lock: tokio::sync::Mutex<()>,
     host_leases: AtomicUsize,
     client_leases: AtomicUsize,
     runtime_refs: AtomicUsize,
@@ -243,6 +252,7 @@ impl SharedIrohState {
         Self {
             entry: Mutex::new(None),
             init_lock: tokio::sync::Mutex::new(()),
+            claim_lock: tokio::sync::Mutex::new(()),
             host_leases: AtomicUsize::new(0),
             client_leases: AtomicUsize::new(0),
             runtime_refs: AtomicUsize::new(0),
@@ -564,11 +574,77 @@ pub struct OpenUURuntime {
     seq: AtomicU64,
 }
 
+/// Single-flight first-use automatic claim of cloud-dispatched backup relays (`/v1/relay-pool`).
+/// Skips immediately when `lan_only` is enabled, `coord_url` is empty, or `backup_relays_claimed` is already true.
+async fn maybe_auto_claim_backup_relays(
+    shared: &Arc<SharedIrohState>,
+    identity_arc: &Arc<Mutex<DeviceIdentity>>,
+) -> bool {
+    if shared.runtime_refs.load(Ordering::SeqCst) == 0
+        || shared.background_idle.load(Ordering::SeqCst)
+    {
+        return false;
+    }
+    let should_try = identity_arc.lock().ok().is_some_and(|g| {
+        !g.wan_config.lan_only
+            && !g.wan_config.backup_relays_claimed
+            && !g.wan_config.coord_url.trim().is_empty()
+    });
+    if !should_try {
+        return false;
+    }
+
+    let _claim_guard = shared.claim_lock.lock().await;
+    let Some((coord_url, allow_insecure)) = identity_arc.lock().ok().and_then(|g| {
+        let coord = g.wan_config.coord_url.trim().to_string();
+        (!g.wan_config.lan_only && !g.wan_config.backup_relays_claimed && !coord.is_empty())
+            .then_some((coord, g.wan_config.allow_insecure_tls))
+    }) else {
+        return false;
+    };
+
+    let Ok(Ok(pool)) = tokio::time::timeout(
+        Duration::from_millis(3000),
+        coord_fetch_relay_pool(&coord_url, allow_insecure),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !pool.ok {
+        return false;
+    }
+
+    let pairs: Vec<(String, String)> = pool
+        .relays
+        .into_iter()
+        .map(|r| (r.url, r.auth_token))
+        .collect();
+
+    if let Ok(mut guard) = identity_arc.lock() {
+        if guard.wan_config.lan_only
+            || guard.wan_config.backup_relays_claimed
+            || guard.wan_config.coord_url.trim() != coord_url
+        {
+            return false;
+        }
+        let prev_key = RelayBindKey::from_wan(&guard.wan_config);
+        let mut next_cfg = guard.wan_config.clone();
+        next_cfg.merge_claimed_backup_relays(&pairs);
+        next_cfg.backup_relays_last_check_ms = crate::identity::now_epoch_ms();
+        let changed = RelayBindKey::from_wan(&next_cfg) != prev_key;
+        let _ = guard.set_wan_config(next_cfg);
+        return changed;
+    }
+    false
+}
+
 async fn acquire_shared_iroh_for_host(
     shared: &Arc<SharedIrohState>,
     identity_arc: &Arc<Mutex<DeviceIdentity>>,
     preferred_port: u16,
 ) -> crate::error::Result<(iroh::Endpoint, StunProbeOutcome, watch::Sender<bool>)> {
+    let _ = maybe_auto_claim_backup_relays(shared, identity_arc).await;
     let _guard = shared.init_lock.lock().await;
     let cur_id = identity_arc.lock().unwrap().clone();
     let want_key = RelayBindKey::from_wan(&cur_id.wan_config);
@@ -624,6 +700,7 @@ async fn acquire_shared_iroh_for_client(
     shared: &Arc<SharedIrohState>,
     identity_arc: &Arc<Mutex<DeviceIdentity>>,
 ) -> crate::error::Result<(iroh::Endpoint, SharedIrohClientLease)> {
+    let _ = maybe_auto_claim_backup_relays(shared, identity_arc).await;
     let cur_id = identity_arc.lock().unwrap().clone();
     let want_key = RelayBindKey::from_wan(&cur_id.wan_config);
 
@@ -689,6 +766,7 @@ async fn prewarm_shared_iroh_endpoint(
     shared: &Arc<SharedIrohState>,
     identity_arc: &Arc<Mutex<DeviceIdentity>>,
 ) -> crate::error::Result<iroh::Endpoint> {
+    let _ = maybe_auto_claim_backup_relays(shared, identity_arc).await;
     if let Some(ep) = shared.current_live_endpoint() {
         return Ok(ep);
     }
@@ -1881,6 +1959,17 @@ pub unsafe extern "C" fn openuu_runtime_create(device_name: *const c_char) -> *m
         else {
             return std::ptr::null_mut();
         };
+        #[cfg(not(test))]
+        {
+            let bg_shared = Arc::clone(&shared_iroh);
+            let bg_id = Arc::clone(&identity);
+            tokio_rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if maybe_auto_claim_backup_relays(&bg_shared, &bg_id).await {
+                    close_shared_iroh_if_idle(&bg_shared).await;
+                }
+            });
+        }
         let rt = Box::new(OpenUURuntime {
             tokio_rt,
             identity,
@@ -1941,6 +2030,17 @@ pub unsafe extern "C" fn openuu_runtime_create_with_dir(
         else {
             return std::ptr::null_mut();
         };
+        #[cfg(not(test))]
+        {
+            let bg_shared = Arc::clone(&shared_iroh);
+            let bg_id = Arc::clone(&identity);
+            tokio_rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if maybe_auto_claim_backup_relays(&bg_shared, &bg_id).await {
+                    close_shared_iroh_if_idle(&bg_shared).await;
+                }
+            });
+        }
         let rt = Box::new(OpenUURuntime {
             tokio_rt,
             identity,
@@ -2066,17 +2166,77 @@ pub unsafe extern "C" fn openuu_set_wan_config_json(
     {
         cfg.relay_auth_token = crate::identity::default_relay_auth_token();
     }
+    cfg.sanitize_backup_relays();
+    let incoming_saw_claim = cfg.backup_relays_claimed;
     let (relay_changed, prev_lan_only, new_lan_only) = if let Ok(mut guard) = rt.identity.lock() {
+        // If core already completed auto-claim while this UI caller still had a pre-claim snapshot
+        // (`!incoming_saw_claim`), preserve the claimed managed relays instead of letting a stale
+        // startup `setWanConfig` wipe them out.
+        if !incoming_saw_claim
+            && guard.wan_config.backup_relays_claimed
+            && guard.wan_config.coord_url.trim() == cfg.coord_url.trim()
+        {
+            for m in &guard.wan_config.managed_backup_relays {
+                let mk = WanConfig::canonical_relay_key(m);
+                if !cfg
+                    .backup_relays
+                    .iter()
+                    .any(|x| WanConfig::canonical_relay_key(x) == mk)
+                {
+                    cfg.backup_relays.push(m.clone());
+                }
+                if let Some((_, tok)) = guard
+                    .wan_config
+                    .backup_relay_tokens
+                    .iter()
+                    .find(|(k, _)| WanConfig::canonical_relay_key(k) == mk)
+                {
+                    cfg.backup_relay_tokens.insert(m.clone(), tok.clone());
+                }
+            }
+            cfg.managed_backup_relays = guard.wan_config.managed_backup_relays.clone();
+            cfg.backup_relays_claimed = true;
+        }
+        let retained_keys: Vec<String> = cfg
+            .backup_relays
+            .iter()
+            .map(|s| WanConfig::canonical_relay_key(s))
+            .collect();
+        if cfg.managed_backup_relays.is_empty() && !guard.wan_config.managed_backup_relays.is_empty()
+        {
+            cfg.managed_backup_relays = guard
+                .wan_config
+                .managed_backup_relays
+                .iter()
+                .filter(|m| retained_keys.contains(&WanConfig::canonical_relay_key(m)))
+                .cloned()
+                .collect();
+        }
+        cfg.sanitize_backup_relays();
+        if cfg.backup_relays_last_check_ms == 0
+            && guard.wan_config.backup_relays_last_check_ms > 0
+            && guard.wan_config.coord_url.trim() == cfg.coord_url.trim()
+        {
+            cfg.backup_relays_last_check_ms = guard.wan_config.backup_relays_last_check_ms;
+        }
+        if guard.wan_config.backup_relays_claimed
+            && guard.wan_config.coord_url.trim() == cfg.coord_url.trim()
+        {
+            cfg.backup_relays_claimed = true;
+        } else if !cfg.backup_relays.is_empty() {
+            cfg.backup_relays_claimed = true;
+        }
         if guard.wan_config == cfg {
             return 0;
         }
         let prev_lan = guard.wan_config.lan_only;
         let next_lan = cfg.lan_only;
-        let changed = RelayBindKey::from_wan(&guard.wan_config) != RelayBindKey::from_wan(&cfg);
+        let next_key = RelayBindKey::from_wan(&cfg);
+        let changed = RelayBindKey::from_wan(&guard.wan_config) != next_key;
         if guard.set_wan_config(cfg).is_err() {
             return -4;
         }
-        (changed, prev_lan, next_lan)
+        (changed.then_some(next_key), prev_lan, next_lan)
     } else {
         return -4;
     };
@@ -2088,23 +2248,37 @@ pub unsafe extern "C" fn openuu_set_wan_config_json(
         if let Ok(mut st) = rt.coord_status.lock() {
             *st = "仅局域网模式（已关闭外网寻址与中继）".to_string();
         }
-        let shared = Arc::clone(&rt.shared_iroh);
-        rt.tokio_rt.spawn(async move {
-            close_shared_iroh_if_idle(&shared).await;
+        let old_ep = rt.shared_iroh.entry.lock().ok().and_then(|mut g| {
+            (!rt.shared_iroh.is_in_use()).then(|| g.take().map(|e| e.endpoint)).flatten()
         });
+        if let Some(ep) = old_ep {
+            rt.tokio_rt.spawn(async move {
+                ep.close().await;
+            });
+        }
     } else {
         if prev_lan_only && rt.host_running.load(Ordering::SeqCst) {
             if let Ok(mut st) = rt.coord_status.lock() {
                 *st = "已退出仅局域网模式，重启被控服务后恢复跨网连接".to_string();
             }
         }
-        // Only reset the shared iroh endpoint when bind settings actually changed AND no host or
-        // active client session is currently using it (avoids evicting our own host from the relay).
-        if relay_changed {
-            let shared = Arc::clone(&rt.shared_iroh);
-            rt.tokio_rt.spawn(async move {
-                close_shared_iroh_if_idle(&shared).await;
+        // Take any stale idle endpoint synchronously so a late async task can never evict
+        // a newly bound endpoint created immediately after `openuu_set_wan_config_json` returns.
+        if let Some(next_key) = relay_changed {
+            let old_ep = rt.shared_iroh.entry.lock().ok().and_then(|mut g| {
+                if !rt.shared_iroh.is_in_use()
+                    && g.as_ref().is_some_and(|e| e.relay_key != next_key)
+                {
+                    g.take().map(|e| e.endpoint)
+                } else {
+                    None
+                }
             });
+            if let Some(ep) = old_ep {
+                rt.tokio_rt.spawn(async move {
+                    ep.close().await;
+                });
+            }
         }
     }
     0
@@ -3632,7 +3806,7 @@ unsafe fn openuu_connect_smart_inner(
                 let _ = prewarm_shared_iroh_endpoint(&shared_prewarm, &id_prewarm).await;
             });
         }
-        let extra_relays = parse_custom_relay_urls(&cur_id.wan_config.relay_url);
+        let extra_relays = effective_wan_relay_urls(&cur_id.wan_config);
         let mut resolved_ticket: Option<OpenUUTicket> = None;
         let mut target_ep_addr: Option<EndpointAddr> = None;
         let mut saved_code = norm_code.clone();
@@ -4959,7 +5133,7 @@ pub unsafe extern "C" fn openuu_diagnose_target(
             }
 
             // 2. Resolve Ticket / EndpointAddr or Direct IP:Port
-            let extra_relays = parse_custom_relay_urls(&cur_id.wan_config.relay_url);
+            let extra_relays = effective_wan_relay_urls(&cur_id.wan_config);
             let mut resolved_ticket: Option<OpenUUTicket> = None;
             let mut target_ep_addr: Option<EndpointAddr> = None;
             let emit_fail = |t_opt: Option<&OpenUUTicket>, msg: String| {
@@ -6741,6 +6915,362 @@ pub unsafe extern "C" fn openuu_check_update_channel(
                 chan,
             )
             .await;
+            if let Ok(json) = serde_json::to_string(&res) {
+                emit_status(on_result, ctx, &json);
+            }
+        });
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRelaysFetchResultJson {
+    pub ok: bool,
+    pub added: usize,
+    pub total: usize,
+    pub backup_relays: Vec<String>,
+    #[serde(default)]
+    pub backup_relay_tokens: HashMap<String, String>,
+    pub managed_backup_relays: Vec<String>,
+    pub backup_relays_claimed: bool,
+    #[serde(default)]
+    pub backup_relays_mute_auto_check: bool,
+    #[serde(default)]
+    pub backup_relays_last_check_ms: u64,
+    pub message: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+const BACKUP_RELAYS_DAILY_CHECK_INTERVAL_MS: u64 = 24 * 3600 * 1000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupRelaysDailyCheckResultJson {
+    pub checked: bool,
+    pub auto_claimed: bool,
+    pub changed: bool,
+    pub muted: bool,
+    #[serde(default)]
+    pub current_relays: Vec<String>,
+    #[serde(default)]
+    pub current_tokens: HashMap<String, String>,
+    #[serde(default)]
+    pub cloud_relays: Vec<String>,
+    #[serde(default)]
+    pub proposed_relays: Vec<String>,
+    #[serde(default)]
+    pub proposed_tokens: HashMap<String, String>,
+    #[serde(default)]
+    pub proposed_managed_relays: Vec<String>,
+    #[serde(default)]
+    pub last_check_ms: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_fetch_backup_relays(
+    rt: *mut OpenUURuntime,
+    on_result: Option<OpenUUStatusCallback>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        let rt_ref = &*rt;
+        let cur_id = rt_ref.snapshot_identity();
+        let ctx = SendPtr::new(user_ctx);
+        if cur_id.wan_config.lan_only {
+            let res = BackupRelaysFetchResultJson {
+                ok: false,
+                added: 0,
+                total: cur_id.wan_config.backup_relays.len(),
+                backup_relays: cur_id.wan_config.backup_relays.clone(),
+                backup_relay_tokens: cur_id.wan_config.backup_relay_tokens.clone(),
+                managed_backup_relays: cur_id.wan_config.managed_backup_relays.clone(),
+                backup_relays_claimed: cur_id.wan_config.backup_relays_claimed,
+                backup_relays_mute_auto_check: cur_id.wan_config.backup_relays_mute_auto_check,
+                backup_relays_last_check_ms: cur_id.wan_config.backup_relays_last_check_ms,
+                message: String::new(),
+                error: "仅局域网模式已开启，无法拉取云端备用中继".to_string(),
+            };
+            if let Ok(json) = serde_json::to_string(&res) {
+                emit_status(on_result, ctx, &json);
+            }
+            return 0;
+        }
+        let coord_url = cur_id.wan_config.coord_url.trim().to_string();
+        let allow_insecure = cur_id.wan_config.allow_insecure_tls;
+        if coord_url.is_empty() {
+            let res = BackupRelaysFetchResultJson {
+                ok: false,
+                added: 0,
+                total: cur_id.wan_config.backup_relays.len(),
+                backup_relays: cur_id.wan_config.backup_relays.clone(),
+                backup_relay_tokens: cur_id.wan_config.backup_relay_tokens.clone(),
+                managed_backup_relays: cur_id.wan_config.managed_backup_relays.clone(),
+                backup_relays_claimed: cur_id.wan_config.backup_relays_claimed,
+                backup_relays_mute_auto_check: cur_id.wan_config.backup_relays_mute_auto_check,
+                backup_relays_last_check_ms: cur_id.wan_config.backup_relays_last_check_ms,
+                message: String::new(),
+                error: "请先填写寻址服务 (Coord) 地址".to_string(),
+            };
+            if let Ok(json) = serde_json::to_string(&res) {
+                emit_status(on_result, ctx, &json);
+            }
+            return 0;
+        }
+
+        let identity_arc = Arc::clone(&rt_ref.identity);
+        let shared = Arc::clone(&rt_ref.shared_iroh);
+        rt_ref.tokio_rt.spawn(async move {
+            let _claim_guard = shared.claim_lock.lock().await;
+            let res = match coord_fetch_relay_pool(&coord_url, allow_insecure).await {
+                Ok(pool) if pool.ok => {
+                    let pairs: Vec<(String, String)> = pool
+                        .relays
+                        .into_iter()
+                        .map(|r| (r.url, r.auth_token))
+                        .collect();
+                    let fetched_count = pairs.len();
+                    let mut relay_changed = false;
+                    let out = if let Ok(mut guard) = identity_arc.lock() {
+                        let prev_key = RelayBindKey::from_wan(&guard.wan_config);
+                        let mut next_cfg = guard.wan_config.clone();
+                        let added = next_cfg.merge_claimed_backup_relays(&pairs);
+                        // Manual fetch explicitly resumes daily automatic checks ("直到他重新手工点击获取 才恢复到每天获取")
+                        next_cfg.backup_relays_mute_auto_check = false;
+                        let now_ms = crate::identity::now_epoch_ms();
+                        next_cfg.backup_relays_last_check_ms = now_ms;
+                        relay_changed = RelayBindKey::from_wan(&next_cfg) != prev_key;
+                        let save_ok = guard.set_wan_config(next_cfg.clone()).is_ok();
+                        if save_ok {
+                            BackupRelaysFetchResultJson {
+                                ok: true,
+                                added,
+                                total: next_cfg.backup_relays.len(),
+                                backup_relays: next_cfg.backup_relays,
+                                backup_relay_tokens: next_cfg.backup_relay_tokens,
+                                managed_backup_relays: next_cfg.managed_backup_relays,
+                                backup_relays_claimed: true,
+                                backup_relays_mute_auto_check: false,
+                                backup_relays_last_check_ms: now_ms,
+                                message: format!("已同步 {fetched_count} 个云端备用中继节点"),
+                                error: String::new(),
+                            }
+                        } else {
+                            BackupRelaysFetchResultJson {
+                                ok: false,
+                                added: 0,
+                                total: guard.wan_config.backup_relays.len(),
+                                backup_relays: guard.wan_config.backup_relays.clone(),
+                                backup_relay_tokens: guard.wan_config.backup_relay_tokens.clone(),
+                                managed_backup_relays: guard.wan_config.managed_backup_relays.clone(),
+                                backup_relays_claimed: guard.wan_config.backup_relays_claimed,
+                                backup_relays_mute_auto_check: guard.wan_config.backup_relays_mute_auto_check,
+                                backup_relays_last_check_ms: guard.wan_config.backup_relays_last_check_ms,
+                                message: String::new(),
+                                error: "保存备用中继配置失败".to_string(),
+                            }
+                        }
+                    } else {
+                        BackupRelaysFetchResultJson {
+                            ok: false,
+                            added: 0,
+                            total: 0,
+                            backup_relays: Vec::new(),
+                            backup_relay_tokens: HashMap::new(),
+                            managed_backup_relays: Vec::new(),
+                            backup_relays_claimed: false,
+                            backup_relays_mute_auto_check: false,
+                            backup_relays_last_check_ms: 0,
+                            message: String::new(),
+                            error: "无法锁定本地配置状态".to_string(),
+                        }
+                    };
+                    if relay_changed {
+                        close_shared_iroh_if_idle(&shared).await;
+                    }
+                    out
+                }
+                Ok(_) => {
+                    let snap = identity_arc.lock().ok().map(|g| g.wan_config.clone()).unwrap_or_default();
+                    BackupRelaysFetchResultJson {
+                        ok: false,
+                        added: 0,
+                        total: snap.backup_relays.len(),
+                        backup_relays: snap.backup_relays,
+                        backup_relay_tokens: snap.backup_relay_tokens,
+                        managed_backup_relays: snap.managed_backup_relays,
+                        backup_relays_claimed: snap.backup_relays_claimed,
+                        backup_relays_mute_auto_check: snap.backup_relays_mute_auto_check,
+                        backup_relays_last_check_ms: snap.backup_relays_last_check_ms,
+                        message: String::new(),
+                        error: "寻址服务暂未配置可用备用节点".to_string(),
+                    }
+                }
+                Err(e) => {
+                    let snap = identity_arc.lock().ok().map(|g| g.wan_config.clone()).unwrap_or_default();
+                    BackupRelaysFetchResultJson {
+                        ok: false,
+                        added: 0,
+                        total: snap.backup_relays.len(),
+                        backup_relays: snap.backup_relays,
+                        backup_relay_tokens: snap.backup_relay_tokens,
+                        managed_backup_relays: snap.managed_backup_relays,
+                        backup_relays_claimed: snap.backup_relays_claimed,
+                        backup_relays_mute_auto_check: snap.backup_relays_mute_auto_check,
+                        backup_relays_last_check_ms: snap.backup_relays_last_check_ms,
+                        message: String::new(),
+                        error: e.to_string(),
+                    }
+                }
+            };
+            if let Ok(json) = serde_json::to_string(&res) {
+                emit_status(on_result, ctx, &json);
+            }
+        });
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_check_backup_relays_daily(
+    rt: *mut OpenUURuntime,
+    force_now: bool,
+    on_result: Option<OpenUUStatusCallback>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        let rt_ref = &*rt;
+        let cur_id = rt_ref.snapshot_identity();
+        let ctx = SendPtr::new(user_ctx);
+        let wan = &cur_id.wan_config;
+        let coord_url = wan.coord_url.trim().to_string();
+        if wan.lan_only || coord_url.is_empty() {
+            if let Ok(json) = serde_json::to_string(&BackupRelaysDailyCheckResultJson::default()) {
+                emit_status(on_result, ctx, &json);
+            }
+            return 0;
+        }
+        if wan.backup_relays_claimed && wan.backup_relays_mute_auto_check {
+            let res = BackupRelaysDailyCheckResultJson {
+                muted: true,
+                last_check_ms: wan.backup_relays_last_check_ms,
+                ..Default::default()
+            };
+            if let Ok(json) = serde_json::to_string(&res) {
+                emit_status(on_result, ctx, &json);
+            }
+            return 0;
+        }
+        let now_ms = crate::identity::now_epoch_ms();
+        if wan.backup_relays_claimed
+            && !force_now
+            && wan.backup_relays_last_check_ms > 0
+            && now_ms.saturating_sub(wan.backup_relays_last_check_ms)
+                < BACKUP_RELAYS_DAILY_CHECK_INTERVAL_MS
+        {
+            let res = BackupRelaysDailyCheckResultJson {
+                checked: false,
+                changed: false,
+                last_check_ms: wan.backup_relays_last_check_ms,
+                ..Default::default()
+            };
+            if let Ok(json) = serde_json::to_string(&res) {
+                emit_status(on_result, ctx, &json);
+            }
+            return 0;
+        }
+
+        let allow_insecure = wan.allow_insecure_tls;
+        let identity_arc = Arc::clone(&rt_ref.identity);
+        let shared = Arc::clone(&rt_ref.shared_iroh);
+        rt_ref.tokio_rt.spawn(async move {
+            let _claim_guard = shared.claim_lock.lock().await;
+            let res = match coord_fetch_relay_pool(&coord_url, allow_insecure).await {
+                Ok(pool) if pool.ok => {
+                    let pairs: Vec<(String, String)> = pool
+                        .relays
+                        .into_iter()
+                        .map(|r| (r.url, r.auth_token))
+                        .collect();
+                    let cloud_urls: Vec<String> = pairs
+                        .iter()
+                        .map(|(u, _)| u.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let stamp_ms = crate::identity::now_epoch_ms();
+                    let mut relay_changed_on_initial = false;
+
+                    let out = if let Ok(mut guard) = identity_arc.lock() {
+                        if guard.wan_config.lan_only
+                            || guard.wan_config.coord_url.trim() != coord_url
+                        {
+                            BackupRelaysDailyCheckResultJson::default()
+                        } else if !guard.wan_config.backup_relays_claimed {
+                            // First-use silent auto-claim
+                            let prev_key = RelayBindKey::from_wan(&guard.wan_config);
+                            let mut next_cfg = guard.wan_config.clone();
+                            next_cfg.merge_claimed_backup_relays(&pairs);
+                            next_cfg.backup_relays_last_check_ms = stamp_ms;
+                            relay_changed_on_initial =
+                                RelayBindKey::from_wan(&next_cfg) != prev_key;
+                            let _ = guard.set_wan_config(next_cfg.clone());
+                            BackupRelaysDailyCheckResultJson {
+                                checked: true,
+                                auto_claimed: true,
+                                changed: false,
+                                muted: false,
+                                current_relays: next_cfg.backup_relays.clone(),
+                                current_tokens: next_cfg.backup_relay_tokens.clone(),
+                                cloud_relays: cloud_urls,
+                                proposed_relays: next_cfg.backup_relays,
+                                proposed_tokens: next_cfg.backup_relay_tokens,
+                                proposed_managed_relays: next_cfg.managed_backup_relays,
+                                last_check_ms: stamp_ms,
+                            }
+                        } else if guard.wan_config.backup_relays_mute_auto_check {
+                            BackupRelaysDailyCheckResultJson {
+                                muted: true,
+                                last_check_ms: guard.wan_config.backup_relays_last_check_ms,
+                                ..Default::default()
+                            }
+                        } else {
+                            // Record daily check timestamp so we check at most once per 24h
+                            let mut stamped_cfg = guard.wan_config.clone();
+                            stamped_cfg.backup_relays_last_check_ms = stamp_ms;
+                            let (preview_cfg, has_diff) =
+                                stamped_cfg.preview_claimed_backup_relays(&pairs);
+                            let _ = guard.set_wan_config(stamped_cfg.clone());
+                            BackupRelaysDailyCheckResultJson {
+                                checked: true,
+                                auto_claimed: false,
+                                changed: has_diff,
+                                muted: false,
+                                current_relays: stamped_cfg.backup_relays,
+                                current_tokens: stamped_cfg.backup_relay_tokens,
+                                cloud_relays: cloud_urls,
+                                proposed_relays: preview_cfg.backup_relays,
+                                proposed_tokens: preview_cfg.backup_relay_tokens,
+                                proposed_managed_relays: preview_cfg.managed_backup_relays,
+                                last_check_ms: stamp_ms,
+                            }
+                        }
+                    } else {
+                        BackupRelaysDailyCheckResultJson::default()
+                    };
+                    if relay_changed_on_initial {
+                        close_shared_iroh_if_idle(&shared).await;
+                    }
+                    out
+                }
+                _ => BackupRelaysDailyCheckResultJson::default(),
+            };
             if let Ok(json) = serde_json::to_string(&res) {
                 emit_status(on_result, ctx, &json);
             }
@@ -9524,7 +10054,12 @@ mod tests {
             let _ = openuu_start_discovery(probe_rt);
 
             apply_background_idle_with_grace(&*probe_rt, true, Duration::from_millis(25));
-            std::thread::sleep(Duration::from_millis(90));
+            for _ in 0..150 {
+                if ep.is_closed() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert!(
                 ep.is_closed(),
                 "unused prewarmed iroh endpoint must close after background idle grace"
@@ -9665,6 +10200,189 @@ mod tests {
 
             openuu_stop_host(rt);
             openuu_runtime_destroy(rt);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn ffi_auto_claim_and_manual_fetch_backup_relays() {
+        let _guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let suffix = now_epoch_ms();
+        let tmp_dir = std::env::temp_dir().join(format!("openuu-backup-pool-{suffix}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Local mock `/v1/relay-pool` server serving generation 1 -> generation 2
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let gen = Arc::new(AtomicUsize::new(1));
+        let gen_srv = Arc::clone(&gen);
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..5 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    use std::io::{Read, Write};
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let cur = gen_srv.load(Ordering::SeqCst);
+                    let body = if cur == 1 {
+                        r#"{"ok":true,"version":1,"updated_at_ms":1,"relays":[{"url":"http://203.0.113.10","region":"test-1","auth_token":"tok-1"}]}"#
+                    } else {
+                        r#"{"ok":true,"version":2,"updated_at_ms":2,"relays":[{"url":"http://198.51.100.20","region":"test-2","auth_token":"tok-2"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        unsafe {
+            let dir_c = CString::new(tmp_dir.to_string_lossy().as_ref()).unwrap();
+            let name_c = CString::new("BackupPoolTest").unwrap();
+            let rt = openuu_runtime_create_with_dir(name_c.as_ptr(), dir_c.as_ptr());
+            assert!(!rt.is_null());
+
+            // Point coord_url at our local mock server with `backup_relays_claimed = false`
+            let init_wan = CString::new(format!(
+                r#"{{"coord_url":"http://127.0.0.1:{mock_port}","relay_url":"https://127.0.0.1:1","backup_relays":[],"backup_relays_claimed":false,"relay_auth_token":"default-tok","enable_public_fallback":false,"allow_insecure_tls":false}}"#
+            ))
+            .unwrap();
+            assert_eq!(openuu_set_wan_config_json(rt, init_wan.as_ptr()), 0);
+
+            // 1. First-use auto-claim populates `http://203.0.113.10` automatically
+            let changed = (*rt).tokio_rt.block_on(maybe_auto_claim_backup_relays(
+                &(*rt).shared_iroh,
+                &(*rt).identity,
+            ));
+            assert!(changed, "first-use auto-claim should add cloud backup relay");
+            let snap1 = (*rt).snapshot_identity();
+            assert!(snap1.wan_config.backup_relays_claimed);
+            assert_eq!(snap1.wan_config.backup_relays, vec!["http://203.0.113.10"]);
+
+            // 2. User adds their own custom bare-IP node alongside the cloud node
+            let user_wan = CString::new(format!(
+                r#"{{"coord_url":"http://127.0.0.1:{mock_port}","relay_url":"https://127.0.0.1:1","backup_relays":["http://203.0.113.10","10.99.88.77:3340"],"relay_auth_token":"default-tok","enable_public_fallback":false,"allow_insecure_tls":false}}"#
+            ))
+            .unwrap();
+            assert_eq!(openuu_set_wan_config_json(rt, user_wan.as_ptr()), 0);
+
+            // 3. Cloud rotates IP to `198.51.100.20`; clicking Fetch replaces retired cloud IP while keeping user's `10.99.88.77:3340`
+            gen.store(2, Ordering::SeqCst);
+            let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            extern "C" fn on_fetch(ctx: *mut c_void, msg: *const c_char) {
+                let events = unsafe { &*(ctx as *const Mutex<Vec<String>>) };
+                let s = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+                events.lock().unwrap().push(s);
+            }
+            assert_eq!(
+                openuu_fetch_backup_relays(rt, Some(on_fetch), Arc::as_ptr(&events) as *mut c_void),
+                0
+            );
+            for _ in 0..40 {
+                if !events.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let payload = events.lock().unwrap().first().cloned().unwrap_or_default();
+            let parsed: BackupRelaysFetchResultJson = serde_json::from_str(&payload).unwrap();
+            assert!(parsed.ok);
+            assert_eq!(
+                parsed.backup_relays,
+                vec!["10.99.88.77:3340", "http://198.51.100.20"]
+            );
+
+            // 4. Daily check when unchanged -> `changed == false` (no popup)
+            events.lock().unwrap().clear();
+            assert_eq!(
+                openuu_check_backup_relays_daily(
+                    rt,
+                    true,
+                    Some(on_fetch),
+                    Arc::as_ptr(&events) as *mut c_void
+                ),
+                0
+            );
+            for _ in 0..40 {
+                if !events.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let daily_same: BackupRelaysDailyCheckResultJson =
+                serde_json::from_str(&events.lock().unwrap()[0]).unwrap();
+            assert!(daily_same.checked && !daily_same.changed);
+
+            // 5. Cloud changes back to gen 1 -> daily check reports `changed == true` WITHOUT mutating saved relays!
+            gen.store(1, Ordering::SeqCst);
+            events.lock().unwrap().clear();
+            assert_eq!(
+                openuu_check_backup_relays_daily(
+                    rt,
+                    true,
+                    Some(on_fetch),
+                    Arc::as_ptr(&events) as *mut c_void
+                ),
+                0
+            );
+            for _ in 0..40 {
+                if !events.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let daily_diff: BackupRelaysDailyCheckResultJson =
+                serde_json::from_str(&events.lock().unwrap()[0]).unwrap();
+            assert!(daily_diff.checked && daily_diff.changed);
+            assert_eq!(
+                (*rt).snapshot_identity().wan_config.backup_relays,
+                vec!["10.99.88.77:3340", "http://198.51.100.20"],
+                "daily check must not overwrite relays before user clicks Modify"
+            );
+            assert_eq!(
+                daily_diff.proposed_relays,
+                vec!["10.99.88.77:3340", "http://203.0.113.10"]
+            );
+
+            // 6. User clicks "不再提醒" (`backup_relays_mute_auto_check = true`) -> daily check skips (`muted == true`),
+            //    and manual `openuu_fetch_backup_relays` unmutes back to `false`!
+            let mute_wan = CString::new(format!(
+                r#"{{"coord_url":"http://127.0.0.1:{mock_port}","relay_url":"https://127.0.0.1:1","backup_relays":["10.99.88.77:3340"],"backup_relays_claimed":true,"backup_relays_mute_auto_check":true,"relay_auth_token":"default-tok","enable_public_fallback":false,"allow_insecure_tls":false}}"#
+            ))
+            .unwrap();
+            assert_eq!(openuu_set_wan_config_json(rt, mute_wan.as_ptr()), 0);
+            events.lock().unwrap().clear();
+            assert_eq!(
+                openuu_check_backup_relays_daily(
+                    rt,
+                    true,
+                    Some(on_fetch),
+                    Arc::as_ptr(&events) as *mut c_void
+                ),
+                0
+            );
+            let muted_res: BackupRelaysDailyCheckResultJson =
+                serde_json::from_str(&events.lock().unwrap()[0]).unwrap();
+            assert!(muted_res.muted && !muted_res.checked && !muted_res.changed);
+
+            // Manual fetch resumes daily check (`backup_relays_mute_auto_check == false`)
+            events.lock().unwrap().clear();
+            assert_eq!(
+                openuu_fetch_backup_relays(rt, Some(on_fetch), Arc::as_ptr(&events) as *mut c_void),
+                0
+            );
+            for _ in 0..40 {
+                if !events.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(!(*rt).snapshot_identity().wan_config.backup_relays_mute_auto_check);
+
+            openuu_runtime_destroy(rt);
+            let _ = server_thread.join();
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
     }

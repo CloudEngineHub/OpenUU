@@ -498,12 +498,25 @@ final class MultiWindowCaptureManager {
         offSpaceIDs: Set<UInt32>? = nil
     ) -> Bool {
         guard win.frame.width >= 200, win.frame.height >= 180 else { return false }
-        if win.windowLayer == 0 { return true }
+        let axSet = standardAXIDs ?? knownStandardAXWindowIDs
+        if win.windowLayer == 0 {
+            if axSet.contains(win.windowID) { return true }
+            if win.frame.width >= 380 && win.frame.height >= 360 { return true }
+            // Compact borderless layer-0 popups without visible window controls (e.g. Qt/WeChat `@` picker `218x216`
+            // or multi-item avatar context menus spawned over an already-open primary window) are floating popovers.
+            if AXIsProcessTrusted(),
+               let bid = canonicalSharedBundleID(for: win.owningApplication?.bundleIdentifier),
+               let primID = primaryWindowByBundle[bid],
+               primID != win.windowID,
+               (win.frame.width < 280 || win.frame.height < 230) {
+                return false
+            }
+            return true
+        }
         if win.windowLayer > 0 && win.windowLayer <= 25 {
-            let axSet = standardAXIDs ?? knownStandardAXWindowIDs
             if axSet.contains(win.windowID) { return true }
             let cgsSet = offSpaceIDs ?? knownOffSpaceCGWindowIDs
-            if cgsSet.contains(win.windowID) && win.frame.width >= 260 && win.frame.height >= 200 { return true }
+            if cgsSet.contains(win.windowID) && win.frame.width >= 380 && win.frame.height >= 300 { return true }
             if win.frame.width >= 520 && win.frame.height >= 480 {
                 return true
             }
@@ -703,6 +716,14 @@ final class MultiWindowCaptureManager {
     func notifyUserInput(windowID: UInt32) {
         if windowID != 0, let engine = engines[windowID] {
             engine.notifyUserInput()
+            // Clicking an action inside a floating popover/context menu (e.g. right-click avatar -> `@他` or picking
+            // a member in `@` list) mutates the parent window's input field while closing the popover itself; wake
+            // the parent window's capture stream as well so subtle text insertions render immediately.
+            if let item = lastTopology.first(where: { $0.window_id == windowID }),
+               item.parent_window_id != 0,
+               item.parent_window_id != windowID {
+                engines[item.parent_window_id]?.notifyUserInput()
+            }
             return
         }
         if isSharingFullDesktop, let engine = engines[Self.fullDesktopWindowID] {
@@ -884,7 +905,7 @@ final class MultiWindowCaptureManager {
     private static let maxCapturablePopoverLayer: Int = min(400, Int(CGWindowLevelForKey(.draggingWindow)))
 
     /// Filters out tiny transient system overlays while always capturing compact context menus (including single-item Copy/Paste ~52x26pt).
-    private static func isCapturablePopoverFrame(_ frame: CGRect) -> Bool {
+    static func isCapturablePopoverFrame(_ frame: CGRect) -> Bool {
         frame.width >= 42 && frame.height >= 22 && (frame.width >= 50 || frame.height >= 36)
     }
 
@@ -1690,11 +1711,18 @@ final class MultiWindowCaptureManager {
         var startedAny = false
         for win in appWindows {
             guard !retired else { return }
-            if trackedIDs.contains(win.windowID) {
-                engines[win.windowID]?.updateWindowLogicalSize(win.frame.size)
-                continue
-            }
             let isNormal = isNormalAppWindow(win)
+            if trackedIDs.contains(win.windowID), let existingEngine = engines[win.windowID] {
+                if existingEngine.isFloatingPopover == !isNormal {
+                    existingEngine.updateWindowLogicalSize(win.frame.size)
+                    continue
+                }
+                // Window transitioned between normal and popover mode: rebuild capture so BGRA shadow-trimming matches `kind`.
+                engines.removeValue(forKey: win.windowID)
+                await existingEngine.stopCapture()
+                windowContentInsets.removeValue(forKey: win.windowID)
+                windowCroppedSizes.removeValue(forKey: win.windowID)
+            }
             if isNormal {
                 let bid = resolvedSharedBundleID(for: win, pidToSharedBundle: pidToSharedBundle)
                     ?? (win.owningApplication?.bundleIdentifier ?? "")
@@ -1735,13 +1763,21 @@ final class MultiWindowCaptureManager {
         let hasPopover = windows.contains { !isNormalAppWindow($0) }
         let zOrderRank = hasPopover ? currentNormalWindowZOrder() : [:]
 
-        var items: [WindowTopologyItem] = windows.map { win in
+        var items: [WindowTopologyItem] = windows.compactMap { win in
             let bid = resolvedSharedBundleID(for: win, pidToSharedBundle: pidToSharedBundle)
                 ?? (win.owningApplication?.bundleIdentifier ?? "")
             let appName = win.owningApplication?.applicationName ?? "App"
             let primaryID = primaryWindowByBundle[bid] ?? win.windowID
             let isPopover = !isNormalAppWindow(win)
             let isMain = !isPopover && win.windowID == primaryID
+            let inset = windowContentInsets[win.windowID] ?? .zero
+            let size = windowCroppedSizes[win.windowID] ?? win.frame.size
+            // Once shadow-cropping trims transparent Qt/AppKit border shadows (e.g. WeChat's permanent 84x77 layer-3
+            // idle placeholder -> 30x26 content), omit non-interactive sub-menu-sized badges from topology so they
+            // neither spawn floating proxy overlays on the Client nor force continuous popover hover warps on the Host.
+            if isPopover && !Self.isCapturablePopoverFrame(CGRect(origin: .zero, size: size)) {
+                return nil
+            }
             let anchorID: UInt32
             if isMain {
                 anchorID = 0
@@ -1756,8 +1792,6 @@ final class MultiWindowCaptureManager {
                 anchorID = primaryID
             }
             let anchorFrame = frameByID[anchorID] ?? frameByID[primaryID] ?? win.frame
-            let inset = windowContentInsets[win.windowID] ?? .zero
-            let size = windowCroppedSizes[win.windowID] ?? win.frame.size
             let relX = isMain ? Float(0) : Float((win.frame.origin.x + inset.x) - anchorFrame.origin.x)
             let relY = isMain ? Float(0) : Float((win.frame.origin.y + inset.y) - anchorFrame.origin.y)
             let iconState = windowIconStates[win.windowID]

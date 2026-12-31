@@ -439,6 +439,14 @@ final class AppState: ObservableObject {
 
     @Published var wanCoordURL: String = "https://openuu.1kb.ren"
     @Published var wanRelayURL: String = "https://openuu-relay.1kb.ren"
+    @Published var wanBackupRelayRows: [BackupRelayRowItem] = []
+    @Published var wanManagedBackupRelays: [String] = []
+    @Published var wanBackupRelaysClaimed: Bool = false
+    @Published var wanBackupRelaysMuteAutoCheck: Bool = false
+    @Published var wanBackupRelaysLastCheckMs: UInt64 = 0
+    @Published var isFetchingBackupRelays: Bool = false
+    @Published var pendingBackupRelaysDiff: BackupRelaysDailyCheckResultModel? = nil
+    private var backupRelayDailyTimer: Timer?
     @Published var wanRelayAuthToken: String = AppState.defaultRelayToken
     @Published var wanEnablePublicFallback: Bool = true
     @Published var wanAllowInsecureTLS: Bool = false
@@ -1034,6 +1042,8 @@ final class AppState: ObservableObject {
         captureManager.onTopologyChanged = { [weak self] items in
             guard let self, generation.current == session else { return }
             self.activeStreamCount = items.count
+            let popoverIDs = Set(items.lazy.filter { $0.kind == 2 }.map { CGWindowID($0.window_id) })
+            self.inputInjector.setActivePopoverWindowIDs(popoverIDs)
             self.hostBridge.sendWindowTopology(items, generation: generation, session: session)
             if let firstNormal = items.first(where: { $0.kind == 0 }),
                self.mobileViewportCoordinator.activeSpec?.enabled == true,
@@ -1221,10 +1231,44 @@ final class AppState: ObservableObject {
 
     // MARK: - Multi-Host Session Orchestration
 
+    static func buildBackupRelayRows(urls: [String], tokens: [String: String]) -> [BackupRelayRowItem] {
+        urls.map { u in
+            let trimmed = u.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tok = tokens[trimmed]
+                ?? tokens[trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))]
+                ?? tokens.first(where: {
+                    $0.key.trimmingCharacters(in: CharacterSet(charactersIn: "/")).caseInsensitiveCompare(
+                        trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    ) == .orderedSame
+                })?.value
+                ?? ""
+            return BackupRelayRowItem(url: trimmed, token: tok)
+        }
+    }
+
     func currentWanConfigModel() -> WanConfigModel {
-        WanConfigModel(
+        var cleanedBackups: [String] = []
+        var tokenMap: [String: String] = [:]
+        for row in wanBackupRelayRows {
+            let u = row.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !u.isEmpty else { continue }
+            if !cleanedBackups.contains(u) {
+                cleanedBackups.append(u)
+            }
+            let t = row.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty {
+                tokenMap[u] = t
+            }
+        }
+        return WanConfigModel(
             coord_url: wanCoordURL.trimmingCharacters(in: .whitespacesAndNewlines),
             relay_url: wanRelayURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            backup_relays: cleanedBackups,
+            backup_relay_tokens: tokenMap,
+            managed_backup_relays: wanManagedBackupRelays,
+            backup_relays_claimed: wanBackupRelaysClaimed || !cleanedBackups.isEmpty,
+            backup_relays_mute_auto_check: wanBackupRelaysMuteAutoCheck,
+            backup_relays_last_check_ms: wanBackupRelaysLastCheckMs,
             relay_auth_token: wanRelayAuthToken.trimmingCharacters(in: .whitespacesAndNewlines),
             enable_public_fallback: wanEnablePublicFallback,
             allow_insecure_tls: wanAllowInsecureTLS,
@@ -1657,12 +1701,48 @@ final class AppState: ObservableObject {
             isSyncingRequirePinFromCore = false
         }
 
+        let snapClaimed = snap.wan_config.backup_relays_claimed ?? false
+        let snapMuted = snap.wan_config.backup_relays_mute_auto_check ?? false
+        let snapLastCheck = snap.wan_config.backup_relays_last_check_ms ?? 0
+        let snapBackups = snap.wan_config.backup_relays ?? []
+        let snapTokens = snap.wan_config.backup_relay_tokens ?? [:]
+        let snapRows = Self.buildBackupRelayRows(urls: snapBackups, tokens: snapTokens)
+        let snapManaged = snap.wan_config.managed_backup_relays ?? []
+        if snapLastCheck > wanBackupRelaysLastCheckMs {
+            wanBackupRelaysLastCheckMs = snapLastCheck
+        }
+        if !wanBackupRelaysClaimed && snapClaimed {
+            if wanBackupRelayRows.allSatisfy({ $0.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                wanBackupRelayRows = snapRows
+            }
+            wanManagedBackupRelays = snapManaged
+            wanBackupRelaysClaimed = true
+            wanBackupRelaysMuteAutoCheck = snapMuted
+        }
+
         if syncWanFields {
             if wanCoordURL != snap.wan_config.coord_url {
                 wanCoordURL = snap.wan_config.coord_url
             }
             if wanRelayURL != snap.wan_config.relay_url {
                 wanRelayURL = snap.wan_config.relay_url
+            }
+            let curPairs = wanBackupRelayRows.map { [$0.url, $0.token] }
+            let nextPairs = snapRows.map { [$0.url, $0.token] }
+            if curPairs != nextPairs {
+                wanBackupRelayRows = snapRows
+            }
+            if wanManagedBackupRelays != snapManaged {
+                wanManagedBackupRelays = snapManaged
+            }
+            if wanBackupRelaysClaimed != snapClaimed {
+                wanBackupRelaysClaimed = snapClaimed
+            }
+            if wanBackupRelaysMuteAutoCheck != snapMuted {
+                wanBackupRelaysMuteAutoCheck = snapMuted
+            }
+            if wanBackupRelaysLastCheckMs != snapLastCheck {
+                wanBackupRelaysLastCheckMs = snapLastCheck
             }
             let nextToken = snap.wan_config.relay_auth_token ?? ""
             if wanRelayAuthToken != nextToken {
@@ -1748,6 +1828,109 @@ final class AppState: ObservableObject {
                 : L10n.t("log.wan_saved")
         }
         return true
+    }
+
+    func fetchLatestBackupRelays() {
+        guard !isFetchingBackupRelays else { return }
+        // Persist current Coord URL / custom backup edits first so core merges against the latest UI state
+        let draftCfg = currentWanConfigModel()
+        _ = hostBridge.setWanConfig(draftCfg)
+        isFetchingBackupRelays = true
+        hostBridge.fetchBackupRelays { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isFetchingBackupRelays = false
+                if result.ok {
+                    self.wanBackupRelayRows = Self.buildBackupRelayRows(
+                        urls: result.backup_relays,
+                        tokens: result.backup_relay_tokens
+                    )
+                    self.wanManagedBackupRelays = result.managed_backup_relays
+                    self.wanBackupRelaysClaimed = result.backup_relays_claimed
+                    self.wanBackupRelaysMuteAutoCheck = result.backup_relays_mute_auto_check
+                    self.wanBackupRelaysLastCheckMs = result.backup_relays_last_check_ms
+                    let synced = self.currentWanConfigModel()
+                    self.probeBridge.setWanConfig(synced)
+                    self.diagBridge.setWanConfig(synced)
+                    for sess in self.sessions.values {
+                        sess.bridge.setWanConfig(synced)
+                    }
+                    self.statusLog = self.isHostRunning
+                        ? "\(result.message)（\(L10n.t("log.wan_saved_restart"))）"
+                        : result.message
+                } else {
+                    self.statusLog = result.error.isEmpty ? L10n.t("log.wan_save_failed") : result.error
+                }
+            }
+        }
+    }
+
+    func startScheduledBackupRelayChecks() {
+        backupRelayDailyTimer?.invalidate()
+        backupRelayDailyTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.runDailyBackupRelayCheckIfDue()
+            }
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2500))
+            self?.runDailyBackupRelayCheckIfDue()
+        }
+    }
+
+    func runDailyBackupRelayCheckIfDue() {
+        guard !wanLanOnly, !isFetchingBackupRelays, pendingBackupRelaysDiff == nil else { return }
+        if wanBackupRelaysClaimed && wanBackupRelaysMuteAutoCheck { return }
+        hostBridge.checkBackupRelaysDaily(forceNow: false) { [weak self] res in
+            Task { @MainActor in
+                guard let self else { return }
+                if res.last_check_ms > 0 {
+                    self.wanBackupRelaysLastCheckMs = res.last_check_ms
+                }
+                if res.auto_claimed {
+                    self.wanBackupRelayRows = Self.buildBackupRelayRows(
+                        urls: res.proposed_relays,
+                        tokens: res.proposed_tokens
+                    )
+                    self.wanManagedBackupRelays = res.proposed_managed_relays
+                    self.wanBackupRelaysClaimed = true
+                    let synced = self.currentWanConfigModel()
+                    self.probeBridge.setWanConfig(synced)
+                    self.diagBridge.setWanConfig(synced)
+                    for sess in self.sessions.values {
+                        sess.bridge.setWanConfig(synced)
+                    }
+                    return
+                }
+                guard res.checked, res.changed, self.pendingBackupRelaysDiff == nil else { return }
+                MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+                self.pendingBackupRelaysDiff = res
+            }
+        }
+    }
+
+    func applyPendingBackupRelaysDiff(_ res: BackupRelaysDailyCheckResultModel) {
+        pendingBackupRelaysDiff = nil
+        wanBackupRelayRows = Self.buildBackupRelayRows(
+            urls: res.proposed_relays,
+            tokens: res.proposed_tokens
+        )
+        wanManagedBackupRelays = res.proposed_managed_relays
+        wanBackupRelaysClaimed = true
+        wanBackupRelaysMuteAutoCheck = false
+        _ = saveWanSettings()
+    }
+
+    func mutePendingBackupRelaysDiff() {
+        pendingBackupRelaysDiff = nil
+        wanBackupRelaysMuteAutoCheck = true
+        let cfg = currentWanConfigModel()
+        _ = hostBridge.setWanConfig(cfg)
+        probeBridge.setWanConfig(cfg)
+        diagBridge.setWanConfig(cfg)
+        for sess in sessions.values {
+            sess.bridge.setWanConfig(cfg)
+        }
     }
 
     func refreshLocalizedState() {
@@ -1974,6 +2157,7 @@ final class AppState: ObservableObject {
     /// and tears down Host/Client resources before an in-place update or permission relaunch.
     func prepareForImmediateExit() {
         updater.showingUpdateSheet = false
+        pendingBackupRelaysDiff = nil
         showingPermissionGuideSheet = false
         showingAntiFraudSheet = false
         for win in NSApp.windows {
@@ -2076,6 +2260,7 @@ final class AppState: ObservableObject {
     private func stopAllHostStreams() {
         captureManager.retire()
         activeStreamCount = 0
+        inputInjector.setActivePopoverWindowIDs([])
         if mobileViewportCoordinator.activeSpec?.enabled == true {
             mobileViewportCoordinator.scheduleDisconnectGraceRestore(
                 seconds: mobileViewportCoordinator.configuredDisconnectGraceSeconds,
@@ -2141,6 +2326,7 @@ final class AppState: ObservableObject {
             probeBridge.setBackgroundIdle(true)
         }
         updater.startScheduledChecks()
+        startScheduledBackupRelayChecks()
         communityFeed.startScheduledRefresh()
 
         if autoStartHostOnLaunch && !isHostRunning {

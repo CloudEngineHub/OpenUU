@@ -6,8 +6,8 @@
 // - Always-on-top Document Picture-in-Picture (Chrome/Edge 116+)
 // - Native CJK IME input, cross-OS shortcut translation, clipboard sync, drag-drop file transfer
 
-import { detectLang, setLang, t } from "./i18n.js?v=0.13.1";
-import { RemoteToolsController } from "./tools.js?v=0.13.1";
+import { detectLang, setLang, t } from "./i18n.js?v=0.14.0-exp.1";
+import { RemoteToolsController } from "./tools.js?v=0.14.0-exp.1";
 import {
   CODE_TO_MAC_KEYCODE,
   buildModifierMask,
@@ -15,23 +15,23 @@ import {
   isSelectNavigationKey,
   createImeInputController,
   createRemoteKeyboardController,
-} from "./keymap.js?v=0.13.1";
+} from "./keymap.js?v=0.14.0-exp.1";
 import {
   probeHevcWebCodecsSupport,
   WindowVideoDecoder,
   RemoteAudioPlayer,
-} from "./media.js?v=0.13.1";
+} from "./media.js?v=0.14.0-exp.1";
 import {
   ENHANCE_STORAGE_KEY,
   normalizeEnhanceLevel,
   paintVideoSource,
-} from "./enhance.js?v=0.13.1";
+} from "./enhance.js?v=0.14.0-exp.1";
 import {
   OpenUUHybridClient,
   DEFAULT_COORD_URL,
   DEFAULT_RELAY_URL,
   DEFAULT_RELAY_AUTH_TOKEN,
-} from "./transport.js?v=0.13.1";
+} from "./transport.js?v=0.14.0-exp.1";
 
 // Tag the master workbench window so child pop-outs spawned by other pop-outs can resolve it directly.
 window.__openuuMaster = true;
@@ -2741,14 +2741,14 @@ bindStagePointerInput(
 );
 
 // Keyboard + IME on main workbench
-function sendRemoteKeyTap(windowId, keyCode, modifiers = 0) {
+function sendRemoteKeyTap(windowId, keyCode, modifiers = 0, isRepeat = false) {
   if (!state.client || !windowId) return;
   state.client.sendControl({
     type: "key",
     window_id: windowId,
     key_code: keyCode,
     is_down: true,
-    is_repeat: false,
+    is_repeat: Boolean(isRepeat),
     modifiers,
   });
   setTimeout(() => {
@@ -2760,7 +2760,7 @@ function sendRemoteKeyTap(windowId, keyCode, modifiers = 0) {
       is_repeat: false,
       modifiers,
     });
-  }, 25);
+  }, 20);
   armInteractionFrameWatchdog(windowId);
 }
 
@@ -2939,14 +2939,76 @@ el.btnMobileInputClose?.addEventListener("click", () => {
   setMobileInputBarOpen(false);
 });
 
+const REPEATABLE_MOBILE_REMOTE_KEYS = new Set([
+  "Backspace",
+  "Delete",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+]);
+
 el.mobileInputBar?.querySelectorAll("[data-remote-key]").forEach((btn) => {
-  // Keep focus on the text input so the mobile software keyboard doesn't flicker/dismiss
-  btn.addEventListener("pointerdown", (e) => e.preventDefault());
-  btn.addEventListener("click", () => {
-    const kc = CODE_TO_MAC_KEYCODE[btn.dataset.remoteKey];
-    if (kc !== undefined && state.activeWindowId) {
-      sendRemoteKeyTap(state.activeWindowId, kc);
+  const keyName = btn.dataset.remoteKey || "";
+  const repeatable = REPEATABLE_MOBILE_REMOTE_KEYS.has(keyName);
+  let holdDelayTimer = null;
+  let holdIntervalTimer = null;
+  let handledByPointerDown = false;
+
+  const stopHoldRepeat = () => {
+    if (holdDelayTimer !== null) {
+      clearTimeout(holdDelayTimer);
+      holdDelayTimer = null;
     }
+    if (holdIntervalTimer !== null) {
+      clearInterval(holdIntervalTimer);
+      holdIntervalTimer = null;
+    }
+  };
+
+  const triggerRemoteKey = (isRepeat) => {
+    const kc = CODE_TO_MAC_KEYCODE[keyName];
+    if (kc !== undefined && state.activeWindowId) {
+      sendRemoteKeyTap(state.activeWindowId, kc, 0, isRepeat);
+    }
+  };
+
+  // Keep focus on the text input so the mobile software keyboard doesn't flicker/dismiss
+  btn.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    stopHoldRepeat();
+    handledByPointerDown = true;
+    triggerRemoteKey(false);
+    if (repeatable) {
+      try {
+        btn.setPointerCapture?.(e.pointerId);
+      } catch {}
+      holdDelayTimer = setTimeout(() => {
+        holdDelayTimer = null;
+        holdIntervalTimer = setInterval(() => {
+          if (!state.activeWindowId || el.mobileInputBar?.hidden) {
+            stopHoldRepeat();
+            return;
+          }
+          triggerRemoteKey(true);
+        }, 55);
+      }, 360);
+    }
+  });
+  btn.addEventListener("pointerup", stopHoldRepeat);
+  btn.addEventListener("pointercancel", stopHoldRepeat);
+  btn.addEventListener("lostpointercapture", stopHoldRepeat);
+  window.addEventListener("blur", stopHoldRepeat);
+  // Keyboard / assistive accessibility fallback when activated without pointerdown
+  btn.addEventListener("click", () => {
+    if (handledByPointerDown) {
+      handledByPointerDown = false;
+      return;
+    }
+    triggerRemoteKey(false);
   });
 });
 

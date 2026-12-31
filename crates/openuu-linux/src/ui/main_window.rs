@@ -835,9 +835,92 @@ impl MainWindow {
         coord_entry.set_text(&wan_snap.coord_url);
         coord_entry.set_placeholder_text(Some("Coordination URL (https://openuu.1kb.ren)"));
 
+        let primary_relay_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let relay_entry = gtk4::Entry::new();
+        relay_entry.set_hexpand(true);
         relay_entry.set_text(&wan_snap.relay_url);
         relay_entry.set_placeholder_text(Some("Relay URL (https://openuu-relay.1kb.ren)"));
+        let relay_token_entry = gtk4::Entry::new();
+        relay_token_entry.set_width_chars(30);
+        relay_token_entry.set_text(&wan_snap.relay_auth_token);
+        relay_token_entry.set_placeholder_text(Some(tr("鉴权 Token（无则留空）", "Auth Token (optional)")));
+        primary_relay_row.append(&relay_entry);
+        primary_relay_row.append(&relay_token_entry);
+
+        let backup_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let backup_entries: std::rc::Rc<
+            std::cell::RefCell<Vec<(gtk4::Box, gtk4::Entry, gtk4::Entry)>>,
+        > = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let managed_backups_state: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(wan_snap.managed_backup_relays.clone()));
+        let claimed_state: std::rc::Rc<std::cell::Cell<bool>> =
+            std::rc::Rc::new(std::cell::Cell::new(wan_snap.backup_relays_claimed));
+        let mute_state: std::rc::Rc<std::cell::Cell<bool>> =
+            std::rc::Rc::new(std::cell::Cell::new(wan_snap.backup_relays_mute_auto_check));
+        let last_check_state: std::rc::Rc<std::cell::Cell<u64>> =
+            std::rc::Rc::new(std::cell::Cell::new(wan_snap.backup_relays_last_check_ms));
+
+        let append_backup_row = {
+            let backup_box = backup_box.clone();
+            let backup_entries = backup_entries.clone();
+            std::rc::Rc::new(move |initial_url: &str, initial_tok: &str| {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let entry = gtk4::Entry::new();
+                entry.set_hexpand(true);
+                entry.set_text(initial_url);
+                entry.set_placeholder_text(Some(tr(
+                    "备用中继节点（裸 IP / IP:端口 或 http(s)://）",
+                    "Backup Relay (bare IP / IP:port or http(s)://)",
+                )));
+                let tok_entry = gtk4::Entry::new();
+                tok_entry.set_width_chars(30);
+                tok_entry.set_text(initial_tok);
+                tok_entry.set_placeholder_text(Some(tr(
+                    "鉴权 Token（无则留空）",
+                    "Auth Token (optional)",
+                )));
+                let del_btn = gtk4::Button::with_label("−");
+                row.append(&entry);
+                row.append(&tok_entry);
+                row.append(&del_btn);
+                backup_box.append(&row);
+                backup_entries
+                    .borrow_mut()
+                    .push((row.clone(), entry, tok_entry));
+
+                let backup_box_del = backup_box.clone();
+                let backup_entries_del = backup_entries.clone();
+                let row_del = row.clone();
+                del_btn.connect_clicked(move |_| {
+                    backup_box_del.remove(&row_del);
+                    backup_entries_del
+                        .borrow_mut()
+                        .retain(|(r, _, _)| r != &row_del);
+                });
+            })
+        };
+
+        for b in &wan_snap.backup_relays {
+            let tok = wan_snap
+                .backup_relay_tokens
+                .get(b)
+                .map(String::as_str)
+                .unwrap_or("");
+            append_backup_row(b, tok);
+        }
+
+        let backup_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let add_backup_btn = gtk4::Button::with_label(tr("+ 添加备用节点", "+ Add Backup Relay"));
+        let fetch_backup_btn = gtk4::Button::with_label(tr("获取最新备用", "Fetch Cloud Backups"));
+        backup_actions.append(&add_backup_btn);
+        backup_actions.append(&fetch_backup_btn);
+
+        {
+            let append_cb = append_backup_row.clone();
+            add_backup_btn.connect_clicked(move |_| {
+                append_cb("", "");
+            });
+        }
 
         let fallback_chk = gtk4::CheckButton::with_label(tr(
             "启用公共 n0 Iroh Relay 兜底",
@@ -866,18 +949,350 @@ impl MainWindow {
             let core = self.core.clone();
             let ce = coord_entry.clone();
             let re = relay_entry.clone();
+            let rte = relay_token_entry.clone();
             let fc = fallback_chk.clone();
             let csc = cross_subnet_chk.clone();
             let loc = lan_only_chk.clone();
             let ws = wan_status.clone();
-            let tok = wan_snap.relay_auth_token.clone();
+            let be = backup_entries.clone();
+            let mb = managed_backups_state.clone();
+            let cs = claimed_state.clone();
+            let ms = mute_state.clone();
+            let lcs = last_check_state.clone();
+            let append_cb = append_backup_row.clone();
+            let backup_box_ref = backup_box.clone();
+            let fetch_btn_ref = fetch_backup_btn.clone();
+            let allow_insecure = wan_snap.allow_insecure_tls;
+            let allow_direct_iface = wan_snap.allow_direct_interface;
+
+            fetch_backup_btn.connect_clicked(move |_| {
+                let mut backups = Vec::new();
+                let mut tokens = std::collections::HashMap::new();
+                for (_, e, te) in be.borrow().iter() {
+                    let u = e.text().trim().to_string();
+                    if !u.is_empty() {
+                        backups.push(u.clone());
+                        let t = te.text().trim().to_string();
+                        if !t.is_empty() {
+                            tokens.insert(u, t);
+                        }
+                    }
+                }
+                let draft = WanConfigModel {
+                    coord_url: ce.text().trim().to_string(),
+                    relay_url: re.text().trim().to_string(),
+                    backup_relays: backups,
+                    backup_relay_tokens: tokens,
+                    managed_backup_relays: mb.borrow().clone(),
+                    backup_relays_claimed: cs.get(),
+                    backup_relays_mute_auto_check: false,
+                    backup_relays_last_check_ms: lcs.get(),
+                    relay_auth_token: rte.text().trim().to_string(),
+                    enable_public_fallback: fc.is_active(),
+                    allow_insecure_tls: allow_insecure,
+                    allow_direct_interface: allow_direct_iface,
+                    allow_cross_subnet_lan: csc.is_active(),
+                    lan_only: loc.is_active(),
+                };
+                let _ = core.set_wan_config(&draft);
+                fetch_btn_ref.set_sensitive(false);
+                ws.set_text(tr("正在拉取云端备用中继...", "Fetching cloud backup relays..."));
+
+                let core_async = core.clone();
+                let ws_async = ws.clone();
+                let be_async = be.clone();
+                let mb_async = mb.clone();
+                let cs_async = cs.clone();
+                let ms_async = ms.clone();
+                let lcs_async = lcs.clone();
+                let append_async = append_cb.clone();
+                let box_async = backup_box_ref.clone();
+                let btn_async = fetch_btn_ref.clone();
+                gtk4::glib::spawn_future_local(async move {
+                    let res = core_async.fetch_backup_relays().await;
+                    btn_async.set_sensitive(true);
+                    if res.ok {
+                        for (row, _, _) in be_async.borrow().iter() {
+                            box_async.remove(row);
+                        }
+                        be_async.borrow_mut().clear();
+                        for url in &res.backup_relays {
+                            let tok = res
+                                .backup_relay_tokens
+                                .get(url)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            append_async(url, tok);
+                        }
+                        *mb_async.borrow_mut() = res.managed_backup_relays;
+                        cs_async.set(res.backup_relays_claimed);
+                        ms_async.set(false);
+                        lcs_async.set(res.backup_relays_last_check_ms);
+                        ws_async.set_text(&res.message);
+                    } else {
+                        ws_async.set_text(&res.error);
+                    }
+                });
+            });
+        }
+
+        {
+            let core = self.core.clone();
+            let win = self.window.clone();
+            let be = backup_entries.clone();
+            let mb = managed_backups_state.clone();
+            let cs = claimed_state.clone();
+            let ms = mute_state.clone();
+            let lcs = last_check_state.clone();
+            let append_cb = append_backup_row.clone();
+            let box_ref = backup_box.clone();
+            let ws = wan_status.clone();
+            gtk4::glib::spawn_future_local(async move {
+                gtk4::glib::timeout_future(std::time::Duration::from_millis(2500)).await;
+                let res = core.check_backup_relays_daily(false).await;
+                if res.last_check_ms > 0 {
+                    lcs.set(res.last_check_ms);
+                }
+                if res.auto_claimed {
+                    for (row, _, _) in be.borrow().iter() {
+                        box_ref.remove(row);
+                    }
+                    be.borrow_mut().clear();
+                    for u in &res.proposed_relays {
+                        let tok = res.proposed_tokens.get(u).map(String::as_str).unwrap_or("");
+                        append_cb(u, tok);
+                    }
+                    *mb.borrow_mut() = res.proposed_managed_relays;
+                    cs.set(true);
+                    return;
+                }
+                if !res.checked || !res.changed {
+                    return;
+                }
+                let dlg = gtk4::Window::builder()
+                    .transient_for(&win)
+                    .modal(true)
+                    .title(tr("检测到备用中继节点更新", "Backup Relay Nodes Updated"))
+                    .default_width(660)
+                    .resizable(false)
+                    .build();
+
+                let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+                root.set_margin_top(18);
+                root.set_margin_bottom(18);
+                root.set_margin_start(18);
+                root.set_margin_end(18);
+
+                let heading = gtk4::Label::new(Some(tr(
+                    "检测到备用中继节点更新",
+                    "Backup Relay Nodes Updated",
+                )));
+                heading.set_xalign(0.0);
+                heading.add_css_class("title-3");
+                let sub = gtk4::Label::new(Some(tr(
+                    "对比当前本地配置与云端下发更新（你手动添加的自定义节点会自动保留）",
+                    "Compare current local nodes with the latest cloud update (custom nodes are preserved)",
+                )));
+                sub.set_xalign(0.0);
+                sub.add_css_class("dim-label");
+                root.append(&heading);
+                root.append(&sub);
+
+                let cols = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+                cols.set_homogeneous(true);
+
+                let mask_tok = |t: Option<&String>| -> String {
+                    match t.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        None => tr("无鉴权 Token", "No Auth Token").to_string(),
+                        Some(s) if s.chars().count() <= 12 => format!("Token: {s}"),
+                        Some(s) => {
+                            let head: String = s.chars().take(8).collect();
+                            let tail: String = s
+                                .chars()
+                                .rev()
+                                .take(4)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            format!("Token: {head}••••{tail}")
+                        }
+                    }
+                };
+
+                let build_col = |title: &str,
+                                 urls: &[String],
+                                 toks: &std::collections::HashMap<String, String>,
+                                 other_urls: &[String],
+                                 other_toks: &std::collections::HashMap<String, String>,
+                                 is_right: bool|
+                 -> gtk4::Frame {
+                    let frame = gtk4::Frame::new(Some(title));
+                    let sc = gtk4::ScrolledWindow::builder()
+                        .min_content_height(190)
+                        .max_content_height(260)
+                        .build();
+                    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                    list.set_margin_top(10);
+                    list.set_margin_bottom(10);
+                    list.set_margin_start(10);
+                    list.set_margin_end(10);
+                    if urls.is_empty() {
+                        let empty = gtk4::Label::new(Some(tr("暂无备用节点", "No backup nodes")));
+                        empty.add_css_class("dim-label");
+                        list.append(&empty);
+                    } else {
+                        for u in urls {
+                            let tag = if !other_urls.iter().any(|o| o.eq_ignore_ascii_case(u)) {
+                                if is_right {
+                                    tr("[新增]", "[Added]")
+                                } else {
+                                    tr("[移除]", "[Removed]")
+                                }
+                            } else if toks.get(u) != other_toks.get(u) {
+                                if is_right {
+                                    tr("[密钥更新]", "[Token Updated]")
+                                } else {
+                                    tr("[密钥旧值]", "[Old Token]")
+                                }
+                            } else {
+                                tr("[保留]", "[Kept]")
+                            };
+                            let row_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                            let line1 = gtk4::Label::new(Some(&format!("{u}  {tag}")));
+                            line1.set_xalign(0.0);
+                            let line2 = gtk4::Label::new(Some(&mask_tok(toks.get(u))));
+                            line2.set_xalign(0.0);
+                            line2.add_css_class("dim-label");
+                            row_box.append(&line1);
+                            row_box.append(&line2);
+                            list.append(&row_box);
+                        }
+                    }
+                    sc.set_child(Some(&list));
+                    frame.set_child(Some(&sc));
+                    frame
+                };
+
+                let left_col = build_col(
+                    &format!("{} ({})", tr("当前本地配置", "Current Local"), res.current_relays.len()),
+                    &res.current_relays,
+                    &res.current_tokens,
+                    &res.proposed_relays,
+                    &res.proposed_tokens,
+                    false,
+                );
+                let right_col = build_col(
+                    &format!("{} ({})", tr("更新后配置", "After Update"), res.proposed_relays.len()),
+                    &res.proposed_relays,
+                    &res.proposed_tokens,
+                    &res.current_relays,
+                    &res.current_tokens,
+                    true,
+                );
+                cols.append(&left_col);
+                cols.append(&right_col);
+                root.append(&cols);
+
+                let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                let mute_btn = gtk4::Button::with_label(tr("不再提醒", "Don't Remind Again"));
+                let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                spacer.set_hexpand(true);
+                let cancel_btn = gtk4::Button::with_label(tr("取消", "Cancel"));
+                let apply_btn = gtk4::Button::with_label(tr("确认修改", "Apply Changes"));
+                apply_btn.add_css_class("suggested-action");
+                actions.append(&mute_btn);
+                actions.append(&spacer);
+                actions.append(&cancel_btn);
+                actions.append(&apply_btn);
+                root.append(&actions);
+                dlg.set_child(Some(&root));
+
+                {
+                    let dlg_c = dlg.clone();
+                    cancel_btn.connect_clicked(move |_| dlg_c.close());
+                }
+                {
+                    let dlg_m = dlg.clone();
+                    let core_m = core.clone();
+                    let ms_m = ms.clone();
+                    mute_btn.connect_clicked(move |_| {
+                        let mut next = core_m.identity_snapshot().wan_config;
+                        next.backup_relays_mute_auto_check = true;
+                        let _ = core_m.set_wan_config(&next);
+                        ms_m.set(true);
+                        dlg_m.close();
+                    });
+                }
+                {
+                    let dlg_a = dlg.clone();
+                    apply_btn.connect_clicked(move |_| {
+                        let mut next = core.identity_snapshot().wan_config;
+                        next.backup_relays = res.proposed_relays.clone();
+                        next.backup_relay_tokens = res.proposed_tokens.clone();
+                        next.managed_backup_relays = res.proposed_managed_relays.clone();
+                        next.backup_relays_claimed = true;
+                        next.backup_relays_mute_auto_check = false;
+                        if core.set_wan_config(&next).is_ok() {
+                            for (row, _, _) in be.borrow().iter() {
+                                box_ref.remove(row);
+                            }
+                            be.borrow_mut().clear();
+                            for u in &res.proposed_relays {
+                                let tok = res.proposed_tokens.get(u).map(String::as_str).unwrap_or("");
+                                append_cb(u, tok);
+                            }
+                            *mb.borrow_mut() = res.proposed_managed_relays.clone();
+                            cs.set(true);
+                            ms.set(false);
+                            ws.set_text(tr("备用中继节点已更新。", "Backup relay nodes updated."));
+                        }
+                        dlg_a.close();
+                    });
+                }
+                dlg.present();
+            });
+        }
+
+        {
+            let core = self.core.clone();
+            let ce = coord_entry.clone();
+            let re = relay_entry.clone();
+            let rte = relay_token_entry.clone();
+            let fc = fallback_chk.clone();
+            let csc = cross_subnet_chk.clone();
+            let loc = lan_only_chk.clone();
+            let ws = wan_status.clone();
+            let be = backup_entries.clone();
+            let mb = managed_backups_state.clone();
+            let cs = claimed_state.clone();
+            let ms = mute_state.clone();
+            let lcs = last_check_state.clone();
             let allow_insecure = wan_snap.allow_insecure_tls;
             let allow_direct_iface = wan_snap.allow_direct_interface;
             save_wan_btn.connect_clicked(move |_| {
+                let mut backups = Vec::new();
+                let mut tokens = std::collections::HashMap::new();
+                for (_, e, te) in be.borrow().iter() {
+                    let u = e.text().trim().to_string();
+                    if !u.is_empty() {
+                        backups.push(u.clone());
+                        let t = te.text().trim().to_string();
+                        if !t.is_empty() {
+                            tokens.insert(u, t);
+                        }
+                    }
+                }
                 let model = WanConfigModel {
                     coord_url: ce.text().trim().to_string(),
                     relay_url: re.text().trim().to_string(),
-                    relay_auth_token: tok.clone(),
+                    backup_relays: backups.clone(),
+                    backup_relay_tokens: tokens,
+                    managed_backup_relays: mb.borrow().clone(),
+                    backup_relays_claimed: cs.get() || !backups.is_empty(),
+                    backup_relays_mute_auto_check: ms.get(),
+                    backup_relays_last_check_ms: lcs.get(),
+                    relay_auth_token: rte.text().trim().to_string(),
                     enable_public_fallback: fc.is_active(),
                     allow_insecure_tls: allow_insecure,
                     allow_direct_interface: allow_direct_iface,
@@ -892,7 +1307,9 @@ impl MainWindow {
         }
 
         wan_box.append(&coord_entry);
-        wan_box.append(&relay_entry);
+        wan_box.append(&primary_relay_row);
+        wan_box.append(&backup_box);
+        wan_box.append(&backup_actions);
         wan_box.append(&fallback_chk);
         wan_box.append(&cross_subnet_chk);
         wan_box.append(&lan_only_chk);

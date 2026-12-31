@@ -358,6 +358,12 @@ sealed class ConnectionPhase {
 data class WanConfig(
     val coordUrl: String = OpenUUConstants.DEFAULT_COORD_URL,
     val relayUrl: String = OpenUUConstants.DEFAULT_RELAY_URL,
+    val backupRelays: List<String> = emptyList(),
+    val backupRelayTokens: Map<String, String> = emptyMap(),
+    val managedBackupRelays: List<String> = emptyList(),
+    val backupRelaysClaimed: Boolean = false,
+    val backupRelaysMuteAutoCheck: Boolean = false,
+    val backupRelaysLastCheckMs: Long = 0L,
     val relayAuthToken: String = "",
     val enablePublicFallback: Boolean = true,
     val allowInsecureTls: Boolean = false,
@@ -367,6 +373,18 @@ data class WanConfig(
     fun toJson(): String = JSONObject().apply {
         put("coord_url", coordUrl.trim())
         put("relay_url", relayUrl.trim())
+        put("backup_relays", JSONArray(backupRelays.map { it.trim() }.filter { it.isNotEmpty() }))
+        put("backup_relay_tokens", JSONObject().apply {
+            backupRelayTokens.forEach { (k, v) ->
+                val kt = k.trim()
+                val vt = v.trim()
+                if (kt.isNotEmpty() && vt.isNotEmpty()) put(kt, vt)
+            }
+        })
+        put("managed_backup_relays", JSONArray(managedBackupRelays.map { it.trim() }.filter { it.isNotEmpty() }))
+        put("backup_relays_claimed", backupRelaysClaimed)
+        put("backup_relays_mute_auto_check", backupRelaysMuteAutoCheck)
+        put("backup_relays_last_check_ms", backupRelaysLastCheckMs)
         put("relay_auth_token", relayAuthToken.trim())
         put("enable_public_fallback", enablePublicFallback)
         put("allow_insecure_tls", allowInsecureTls)
@@ -382,9 +400,16 @@ data class WanConfig(
         }.getOrDefault(false)
         val relays = relayUrl.split(',', ';', ' ', '\n', '\r', '\t').filter { it.isNotBlank() }
         val validRelay = relayUrl.isBlank() || (relays.isNotEmpty() && relays.all(::validUrl))
+        val validBackups = backupRelays.map { it.trim() }.filter { it.isNotEmpty() && validUrl(it) }
+        val validBackupSet = validBackups.toSet()
+        val validTokens = backupRelayTokens.filter { (k, v) -> k.trim() in validBackupSet && v.isNotBlank() }
+        val validManaged = managedBackupRelays.map { it.trim() }.filter { it.isNotEmpty() && validUrl(it) }
         return copy(
             coordUrl = if (coordUrl.isBlank() || validUrl(coordUrl)) coordUrl else OpenUUConstants.DEFAULT_COORD_URL,
             relayUrl = if (validRelay) relayUrl else OpenUUConstants.DEFAULT_RELAY_URL,
+            backupRelays = validBackups,
+            backupRelayTokens = validTokens,
+            managedBackupRelays = validManaged,
             // Never forward a saved custom relay credential to a replacement server.
             relayAuthToken = if (validRelay) relayAuthToken else "",
             allowInsecureTls = false
@@ -392,11 +417,39 @@ data class WanConfig(
     }
 
     companion object {
+        private fun optStringList(arr: JSONArray?): List<String> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty()) out.add(s)
+            }
+            return out
+        }
+
+        private fun optStringMap(obj: JSONObject?): Map<String, String> {
+            if (obj == null) return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "").trim()
+                if (k.isNotBlank() && v.isNotEmpty()) out[k.trim()] = v
+            }
+            return out
+        }
+
         fun fromJson(obj: JSONObject?): WanConfig {
             if (obj == null) return WanConfig()
             return WanConfig(
                 coordUrl = obj.optString("coord_url", OpenUUConstants.DEFAULT_COORD_URL),
                 relayUrl = obj.optString("relay_url", OpenUUConstants.DEFAULT_RELAY_URL),
+                backupRelays = optStringList(obj.optJSONArray("backup_relays")),
+                backupRelayTokens = optStringMap(obj.optJSONObject("backup_relay_tokens")),
+                managedBackupRelays = optStringList(obj.optJSONArray("managed_backup_relays")),
+                backupRelaysClaimed = obj.optBoolean("backup_relays_claimed", false),
+                backupRelaysMuteAutoCheck = obj.optBoolean("backup_relays_mute_auto_check", false),
+                backupRelaysLastCheckMs = obj.optLong("backup_relays_last_check_ms", 0L),
                 relayAuthToken = obj.optString("relay_auth_token", ""),
                 enablePublicFallback = obj.optBoolean("enable_public_fallback", true),
                 allowInsecureTls = obj.optBoolean("allow_insecure_tls", false),

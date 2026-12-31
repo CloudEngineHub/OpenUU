@@ -4,6 +4,64 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.14.0-exp.1] - 2026-12-30 (Beta Pre-release)
+
+### English
+
+**Beta preview introducing cloud-dispatched direct-IP backup relay nodes with per-node auth tokens & daily side-by-side comparison prompts, native macOS Remote File Manager folder drag-out / drop-in & live-video upload pacing, cross-platform key-hold auto-repeat & sticky modifier preservation, bidirectional `A → B → A` clipboard sync (#99), and macOS mouse release / double-click / WeChat 4.0 popover fixes.**
+
+#### 1. Cloud-Dispatched Backup Relays, Direct-IP Support & Daily Diff Prompt (All Platforms & Coord)
+- **Multi-Node Backup Relays & Direct-IP Normalization (`openuu-core`, `openuu-coord`, Cloudflare Worker).** Added support for multiple backup relay endpoints alongside the primary relay URL, including domain-free bare IPv4/IPv6 / `IP:port` addresses (automatically normalized to `http://` with doomed UDP `7842` QAD probes disabled on plain-HTTP relays). Both ends advertise their ordered `relay_urls` in coordination presence cards and Tickets so peers intersect and negotiate onto a shared relay node automatically.
+- **Inline Dual-Box Per-Node Auth Tokens.** Replaced the legacy global relay token field with widened inline `[ Endpoint / Bare IP ]  [ Per-Node Auth Token ]` dual-box inputs across macOS, Windows, Linux, iOS, and Android.
+- **Cloud `/v1/relay-pool`, First-Use Auto-Claim & Custom Side-by-Side Diff Dialog.** Clients silently auto-claim cloud-dispatched backup relays on first launch, support manual refresh (`Fetch Cloud Backups`), and check `/v1/relay-pool` every 24 hours—staying completely silent when unchanged or presenting a custom themed side-by-side comparison dialog (`Current Local Config` vs `Updated Config`) with **Apply Changes**, **Cancel**, and **Don't Remind Again** (resumed automatically upon manual fetch) while preserving user-added custom nodes.
+
+#### 2. Native Folder Drag-Out / Drop-In in Remote File Manager & Bulk Transfer Pacing
+- **Native Finder File & Folder Drag-Out / Drop-In (macOS Client, `RemoteToolsWindows`, `DragOutTransferCoordinator`).** Upgraded the macOS Remote File Manager to an `NSTableView` with native `NSFilePromiseProvider` support for both files and entire folders (`UTType.folder`): drag remote folders directly onto Finder or Desktop (recursive directory traversal including hidden files and empty subfolders, symlink-loop skip, bounded 4-stream parallel downloads, `.downloading` placeholder swap, and dotted-name collision suffixing `Folder (2)`), or drop local folders recursively into the remote directory or onto a target subfolder row.
+- **Video-Aware Bulk File Transfer Pacing (`transport.rs`).** Flushes the initial `128 KiB` immediately for 1-RTT responsiveness, then paces large background blob streams (`~3 Mbps` on Relay, `24 Mbps` on WAN Direct P2P) whenever live video streams are active so file transfers never spike RTT or starve interactive video frames, with instant mid-stream cancellation cleanup.
+
+#### 3. macOS Mouse Release Recovery, Double-Click Coalescing, Three-Finger Drag & WeChat 4.0 Popovers
+- **Missing Mouse Release Recovery & Three-Finger Drag Support (`ProxyWindowController`, `InputInjector`).** Tracked mouse presses per button and target window to recover releases that miss the view, cross focus/reconnect boundaries, or pause across macOS Three-Finger Drag (`~0.8s` clutch latch), while restricting local drag-out handoff strictly to outward border crossings so in-window drags (e.g., dragging messages between WeChat conversations) are never hijacked.
+- **Trackpad Double-Click Coalescing & Qt 6 Compatibility.** Suppressed inter-click micro-hover jitter and sub-`4pt` Force Touch micro-drags within `doubleClickInterval`, anchored Click 2 to Click 1's exact coordinate, and extended Silent-Mode post-click cursor restoration beyond `550 ms` so Qt 6 apps (such as WeChat 4.0 with its strict `4px` slop) reliably register double-clicks while preserving double-click-and-drag word selection.
+- **WeChat 4.0 Floating Popover Accuracy (`AXWindowLookup`, `MultiWindowCaptureManager`, `RemotePeerSession`).** Filtered out frameless Qt popups' hidden `0×0` stub close buttons and shadow-cropped `30×26` idle badges, normalized `218×216` `@` member pickers and right-click avatar menus as interactive floating popovers with immediate `mouseEntered` hover delivery, and kept square sticker hover previews click-through.
+
+#### 4. Cross-Platform Key-Hold Auto-Repeat & Mobile Sticky Modifier Preservation
+- **Host Key-Hold Repeat & Clean `Fn` Flags (macOS, Linux X11/Wayland, Android Host).** Kept `.keyboardEventAutorepeat == 0` on macOS Silent-Mode `postToPid` and navigation/delete repeats while stripping inherited `Fn (🌐)` flags (#67); emitted release-before-press key repeats on Linux X11 XTest and Wayland RemoteDesktop Portal; and tracked `downTime` + incrementing `repeatCount` in Android `OpenUUPrivServer`.
+- **Client Key-Hold Repeat & Sticky Modifiers (iOS / iPadOS, Android, Web).** Added continuous auto-repeat tasks for held hardware special keys (`Arrows`, `Backspace`, `Delete`, `PgUp/PgDn`, `Tab`, `Space`) on iPadOS and Web mobile shortcut bars, and preserved active virtual sticky modifiers (`⇧ / ⌘ / ⌥ / ⌃`) on iOS and Android throughout held repeats (e.g., holding `⇧ + ←` for continuous text selection) until finger release.
+
+#### 5. Bidirectional `A → B → A` Clipboard Sync & Clipboard-Manager Echo Suppression (#99, macOS & Windows)
+- **Active-Item Clipboard Deduplication & Atomic Win32 Access (`ClipboardSyncManager.swift`, `ClipboardSyncManager.cs`, `Win32Interop.cs`).** Replaced the multi-item hash trap with active-clipboard origin tracking so re-copying a previous item after a remote overwrite (`A → B → A`) syncs immediately. Rebuilt Windows clipboard capture on atomic Win32 APIs (`OpenClipboard` / `CF_UNICODETEXT` / `CF_DIB` / `CF_HDROP`, bypassing cross-session `SYSTEM` OLE/COM lock failures) and suppressed echo loops from third-party clipboard managers (Ditto, EcoPaste, Clipbara, Snipaste, CopyQ, uTools).
+
+#### 6. Community Configuration
+- **Official WeChat Group 2.** Updated the in-app community group QR code and configuration to **OpenUU WeChat Group 2**.
+
+### 简体中文
+
+**Beta 抢先体验版：新增云端下发免备案裸 IP 备用中继节点（同行独立密钥框 + 每日双栏对比提醒）、macOS 远程文件管理器原生文件夹拖出/拖入与视频优先流控、全平台长按按键连发与虚拟修饰键保持、双向剪贴板 `A → B → A` 重复复制同步（#99），以及 macOS 鼠标释放恢复、双击防漂移与微信 4.0 浮窗交互修复。**
+
+#### 1. 云端下发备用中继节点、免备案裸 IP 直连与每日双栏对比提醒（全平台 + 协调服务）
+- **多备用中继节点与裸 IP 自动协商（`openuu-core`、`openuu-coord`、Cloudflare Worker）。** 在主中继链接之外新增支持多个备用中继节点，支持直接填写免备案裸 IP / `IP:端口`（自动补全 `http://` 并关闭纯 HTTP 节点无效的 UDP `7842` QAD 探测）；两端在在线状态卡与连接 Ticket 中携带完整 `relay_urls` 列表，自动求交集协商落到同一可用中继节点。
+- **加宽同行双框独立鉴权。** macOS、Windows、Linux、iOS 与 Android 统一采用加宽的 `[ 节点地址 / 裸 IP ]  [ 该节点独立鉴权密钥 ]` 同行双框布局，告别单一全局共用密钥。
+- **云端 `/v1/relay-pool`、首次静默申领与自定义左右对比面板。** 首次启动自动静默申领云端备用线路，支持手动点击「获取最新备用」；每 24 小时后台自动比对，一致时静默无感，发生变更时弹出自定义品牌风格**左右双栏对比面板**（`当前本地配置` vs `更新后配置`），支持 **确认修改 / 取消 / 不再提醒**（手动点击获取后自动恢复每日检测），并完整保留用户自行添加的自定义节点。
+
+#### 2. 远程文件管理器原生文件夹拖出 / 拖入与视频优先流控
+- **Finder 原生文件与文件夹直接拖出 / 拖入（macOS 控制端，`RemoteToolsWindows`、`DragOutTransferCoordinator`）。** 将 macOS 远程文件管理器升级为原生 `NSTableView` + `NSFilePromiseProvider` 架构，支持直接将远端**整个文件夹或文件**拖出到本地桌面或 Finder（递归拉取子目录、保留隐藏文件与空目录、跳过目录软链防死循环、4 并发流下载、`.downloading` 占位自动替换及重名自动编号 `Folder (2)`），同时支持将本地文件夹递归拖入上传至远端当前目录或指定子文件夹行。
+- **视频优先的后台大文件动态流控（`transport.rs`）。** 前 `128 KiB` 零延迟突发传输；当存在活跃远控视频流时，对走中继（上限 `~3 Mbps`）与公网 P2P 直连（上限 `24 Mbps`）的后台文件流自动平滑限速，避免拖大文件时拉高延迟导致远控画面卡顿，并支持中途即时取消清理。
+
+#### 3. macOS 远控窗口鼠标释放防丢、双击防漂移、三指拖移与微信 4.0 浮窗修复
+- **鼠标释放防丢失与三指拖移适配（`ProxyWindowController`、`InputInjector`）。** 按鼠标按键与目标窗口独立追踪按下状态，自动恢复移出视图边界、失焦、重连及 macOS **三指拖移（`~0.8s` 离合等待期）** 下的释放与续拖事件；严格仅在向外越过窗口边界时触发拖出到本地，修复微信内将会话 A 的图片/消息拖向左侧会话 B 时误触发本地拖出的问题。
+- **触控板双击坐标锚定与 Qt 6 兼容。** 抑制双击间隔内的微小悬停抖动与 `4pt` 以内 Force Touch 微移，将第二击精准锚定至第一击坐标，并将静音模式点击后光标归位延迟延长至 `≥550ms`，解决微信 4.0（Qt 6 严格 `4px` 容差）双击易失效的问题，同时完整保留双击并拖动选词手势。
+- **微信 4.0 浮窗拓扑与悬停点击修复（`AXWindowLookup`、`MultiWindowCaptureManager`、`RemotePeerSession`）。** 过滤无边框 Qt 浮层隐藏的 `0×0` 假关闭按钮及阴影裁剪后 `30×26` 的透明空闲角标，将 `218×216` `@` 选人列表与头像右键菜单准确识别为可交互浮窗并在鼠标移入时立即同步悬停坐标，同时保持方形表情悬停预览层点击穿透。
+
+#### 4. 全平台长按按键连发与移动端粘滞修饰键保持
+- **被控端长按连发与 `Fn` 标志净化（macOS、Linux X11/Wayland、Android 被控端）。** 修复 macOS 静音后台注入（`postToPid`）下 AppKit 丢弃 `autorepeat=1` 导致长按方向键/退格只走一格的问题并拦截 `Fn (🌐)` 标志污染（#67）；补齐 Linux X11 XTest 与 Wayland Portal 长按重复按键序列，以及 Android `OpenUUPrivServer` 的 `downTime` / `repeatCount` 连续计数。
+- **控制端长按连发与修饰键保持（iOS / iPadOS、Android、Web）。** 为 iPad 外接实体键盘及 Web 移动端快捷栏补齐方向键、退格、删除、翻页、空格等长按循环连发；修复移动端虚拟面板点亮 `⇧ / ⌘ / ⌥ / ⌃` 后长按方向键或退格（如 `⇧ + ←` 连续选字）修饰键被首拍提前清空的问题。
+
+#### 5. 双向剪贴板 `A → B → A` 重复复制同步与第三方剪贴板防回环（#99，macOS & Windows）
+- **当前项溯源去重与 Windows 原生 Win32 原子读写（`ClipboardSyncManager.swift`、`ClipboardSyncManager.cs`、`Win32Interop.cs`）。** 解决远端覆盖本地剪贴板后再次复制同一旧内容（`A → B → A`）被历史哈希拦截无法同步的问题；Windows 改用原生 Win32 原子读取文本/位图/文件列表（绕过 `SYSTEM` 跨会话 OLE/COM 锁冲突），并精准识别拦截 Ditto、EcoPaste、Clipbara、Snipaste、CopyQ、uTools 等第三方剪贴板工具的后台重写回弹。
+
+#### 6. 社区配置更新
+- **官方微信交流 2 群。** 客户端内置社群入口与二维码已更新为 **OpenUU 2群（微信）**。
+
 ## [v0.13.1] - 2026-12-29
 
 ### English

@@ -725,6 +725,16 @@ public sealed class AppState : ObservableBase, IDisposable
         set => SetField(ref _wanRelayUrl, value);
     }
 
+    public List<string> WanBackupRelays { get; private set; } = new();
+    public Dictionary<string, string> WanBackupRelayTokens { get; private set; } = new();
+    public List<string> WanManagedBackupRelays { get; private set; } = new();
+    public bool WanBackupRelaysClaimed { get; private set; }
+    public bool WanBackupRelaysMuteAutoCheck { get; private set; }
+    public ulong WanBackupRelaysLastCheckMs { get; private set; }
+    public bool IsFetchingBackupRelays { get; private set; }
+    public Action<BackupRelaysDailyCheckResultModel>? OnBackupRelaysUpdateDetected { get; set; }
+    private System.Windows.Threading.DispatcherTimer? _backupRelayDailyTimer;
+
     private string _wanRelayAuthToken = DefaultRelayToken;
     public string WanRelayAuthToken
     {
@@ -1316,6 +1326,12 @@ public sealed class AppState : ObservableBase, IDisposable
     {
         CoordUrl = WanCoordUrl.Trim(),
         RelayUrl = WanRelayUrl.Trim(),
+        BackupRelays = WanBackupRelays.Select(s => s.Trim()).Where(s => s.Length > 0).ToList(),
+        BackupRelayTokens = new Dictionary<string, string>(WanBackupRelayTokens),
+        ManagedBackupRelays = WanManagedBackupRelays.ToList(),
+        BackupRelaysClaimed = WanBackupRelaysClaimed || WanBackupRelays.Any(s => !string.IsNullOrWhiteSpace(s)),
+        BackupRelaysMuteAutoCheck = WanBackupRelaysMuteAutoCheck,
+        BackupRelaysLastCheckMs = WanBackupRelaysLastCheckMs,
         RelayAuthToken = WanRelayAuthToken.Trim(),
         EnablePublicFallback = WanEnablePublicFallback,
         AllowInsecureTls = WanAllowInsecureTls,
@@ -1715,6 +1731,18 @@ public sealed class AppState : ObservableBase, IDisposable
             TrustedPeers.Add(tp);
         DeviceBook.SyncFromTrustedPeers(sortedTrusted);
 
+        if (!syncWanFields && !WanBackupRelaysClaimed && snap.WanConfig.BackupRelaysClaimed)
+        {
+            if (WanBackupRelays.All(string.IsNullOrWhiteSpace))
+            {
+                WanBackupRelays = snap.WanConfig.BackupRelays.ToList();
+                WanBackupRelayTokens = new Dictionary<string, string>(snap.WanConfig.BackupRelayTokens);
+            }
+            WanManagedBackupRelays = snap.WanConfig.ManagedBackupRelays.ToList();
+            WanBackupRelaysClaimed = true;
+            NotifyChanged();
+        }
+
         if (syncWanFields)
             ApplyWanFields(snap.WanConfig);
 
@@ -1734,12 +1762,119 @@ public sealed class AppState : ObservableBase, IDisposable
     {
         WanCoordUrl = cfg.CoordUrl;
         WanRelayUrl = cfg.RelayUrl;
+        WanBackupRelays = (cfg.BackupRelays ?? new List<string>()).ToList();
+        WanBackupRelayTokens = new Dictionary<string, string>(cfg.BackupRelayTokens ?? new Dictionary<string, string>());
+        WanManagedBackupRelays = (cfg.ManagedBackupRelays ?? new List<string>()).ToList();
+        WanBackupRelaysClaimed = cfg.BackupRelaysClaimed;
+        WanBackupRelaysMuteAutoCheck = cfg.BackupRelaysMuteAutoCheck;
+        WanBackupRelaysLastCheckMs = cfg.BackupRelaysLastCheckMs;
         WanRelayAuthToken = cfg.RelayAuthToken ?? "";
         WanEnablePublicFallback = cfg.EnablePublicFallback;
         WanAllowInsecureTls = cfg.AllowInsecureTls;
         WanAllowDirectInterface = cfg.AllowDirectInterface;
         WanAllowCrossSubnetLan = cfg.AllowCrossSubnetLan;
         WanLanOnly = cfg.LanOnly;
+    }
+
+    public async Task<BackupRelaysFetchResultModel> FetchLatestBackupRelaysAsync(WanConfigModel draft)
+    {
+        if (IsFetchingBackupRelays)
+            return new BackupRelaysFetchResultModel { Ok = false };
+        HostBridge.SetWanConfig(draft);
+        IsFetchingBackupRelays = true;
+        NotifyChanged();
+        try
+        {
+            var res = await HostBridge.FetchBackupRelaysAsync();
+            if (res.Ok)
+            {
+                WanBackupRelays = res.BackupRelays.ToList();
+                WanBackupRelayTokens = new Dictionary<string, string>(res.BackupRelayTokens);
+                WanManagedBackupRelays = res.ManagedBackupRelays.ToList();
+                WanBackupRelaysClaimed = res.BackupRelaysClaimed;
+                WanBackupRelaysMuteAutoCheck = res.BackupRelaysMuteAutoCheck;
+                WanBackupRelaysLastCheckMs = res.BackupRelaysLastCheckMs;
+                var synced = CurrentWanConfigModel();
+                ProbeBridge.SetWanConfig(synced);
+                DiagBridge.SetWanConfig(synced);
+                foreach (var s in _sessions.Values)
+                    s.Bridge.SetWanConfig(synced);
+                StatusLog = res.Message;
+            }
+            else if (!string.IsNullOrEmpty(res.Error))
+            {
+                StatusLog = res.Error;
+            }
+            return res;
+        }
+        finally
+        {
+            IsFetchingBackupRelays = false;
+            NotifyChanged();
+        }
+    }
+
+    public void StartScheduledBackupRelayChecks()
+    {
+        _backupRelayDailyTimer?.Stop();
+        _backupRelayDailyTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromHours(6)
+        };
+        _backupRelayDailyTimer.Tick += async (_, _) => await RunDailyBackupRelayCheckIfDueAsync();
+        _backupRelayDailyTimer.Start();
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(2500);
+            _ = System.Windows.Application.Current?.Dispatcher.BeginInvoke(async () => await RunDailyBackupRelayCheckIfDueAsync());
+        });
+    }
+
+    public async Task RunDailyBackupRelayCheckIfDueAsync()
+    {
+        if (WanLanOnly || IsFetchingBackupRelays) return;
+        if (WanBackupRelaysClaimed && WanBackupRelaysMuteAutoCheck) return;
+        var res = await HostBridge.CheckBackupRelaysDailyAsync(forceNow: false);
+        if (res.LastCheckMs > 0)
+            WanBackupRelaysLastCheckMs = res.LastCheckMs;
+        if (res.AutoClaimed)
+        {
+            WanBackupRelays = res.ProposedRelays.ToList();
+            WanBackupRelayTokens = new Dictionary<string, string>(res.ProposedTokens);
+            WanManagedBackupRelays = res.ProposedManagedRelays.ToList();
+            WanBackupRelaysClaimed = true;
+            var synced = CurrentWanConfigModel();
+            ProbeBridge.SetWanConfig(synced);
+            DiagBridge.SetWanConfig(synced);
+            foreach (var s in _sessions.Values)
+                s.Bridge.SetWanConfig(synced);
+            NotifyChanged();
+            return;
+        }
+        if (res.Checked && res.Changed)
+            OnBackupRelaysUpdateDetected?.Invoke(res);
+    }
+
+    public void ApplyProposedBackupRelays(BackupRelaysDailyCheckResultModel res)
+    {
+        WanBackupRelays = res.ProposedRelays.ToList();
+        WanBackupRelayTokens = new Dictionary<string, string>(res.ProposedTokens);
+        WanManagedBackupRelays = res.ProposedManagedRelays.ToList();
+        WanBackupRelaysClaimed = true;
+        WanBackupRelaysMuteAutoCheck = false;
+        SaveWanSettings(CurrentWanConfigModel());
+    }
+
+    public void MuteBackupRelaysAutoCheck()
+    {
+        WanBackupRelaysMuteAutoCheck = true;
+        var cfg = CurrentWanConfigModel();
+        HostBridge.SetWanConfig(cfg);
+        ProbeBridge.SetWanConfig(cfg);
+        DiagBridge.SetWanConfig(cfg);
+        foreach (var s in _sessions.Values)
+            s.Bridge.SetWanConfig(cfg);
+        NotifyChanged();
     }
 
     public void ProbeAllSavedDevicesNow()

@@ -439,19 +439,67 @@ struct NetworkAndLogsView: View {
                             .font(.system(size: 12.5, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
                     }
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(L10n.t("net.relay_label"))
                             .frame(width: 144, alignment: .leading)
                         TextField("https://openuu-relay.1kb.ren", text: $state.wanRelayURL)
                             .font(.system(size: 12.5, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
-                    }
-                    HStack {
-                        Text(L10n.t("net.token_label"))
-                            .frame(width: 144, alignment: .leading)
-                        TextField(L10n.t("net.token_placeholder"), text: $state.wanRelayAuthToken)
+                        TextField(L10n.t("net.inline_token_ph"), text: $state.wanRelayAuthToken)
                             .font(.system(size: 12.5, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
+                            .frame(width: 256)
+                        Color.clear
+                            .frame(width: 16, height: 1)
+                    }
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(L10n.t("net.backup_relays_label"))
+                            .frame(width: 144, alignment: .leading)
+                            .padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach($state.wanBackupRelayRows) { $row in
+                                HStack(spacing: 6) {
+                                    TextField(L10n.t("net.backup_relay_ph"), text: $row.url)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .textFieldStyle(.roundedBorder)
+
+                                    TextField(L10n.t("net.inline_token_ph"), text: $row.token)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 256)
+
+                                    Button {
+                                        state.wanBackupRelayRows.removeAll { $0.id == row.id }
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .frame(width: 16)
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                Button(L10n.t("net.add_backup_relay")) {
+                                    state.wanBackupRelayRows.append(BackupRelayRowItem(url: "", token: ""))
+                                }
+                                .controlSize(.small)
+
+                                Button(
+                                    state.isFetchingBackupRelays
+                                        ? L10n.t("net.fetching_backup_relays")
+                                        : L10n.t("net.fetch_backup_relays")
+                                ) {
+                                    state.fetchLatestBackupRelays()
+                                }
+                                .controlSize(.small)
+                                .disabled(state.isFetchingBackupRelays)
+
+                                Text(L10n.t("net.backup_relays_hint"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         Toggle(L10n.t("net.direct_interface"), isOn: Binding(
@@ -633,5 +681,207 @@ struct NetworkAndLogsView: View {
             .frame(maxHeight: .infinity)
         }
         .padding(22)
+    }
+}
+
+struct BackupRelaysDiffSheet: View {
+    let diff: BackupRelaysDailyCheckResultModel
+    let onApply: () -> Void
+    let onCancel: () -> Void
+    let onMute: () -> Void
+    @ObservedObject private var lang = AppLanguageManager.shared
+
+    private enum RowDiffKind {
+        case added
+        case removed
+        case tokenOld
+        case tokenNew
+        case kept
+
+        var label: String {
+            switch self {
+            case .added: return L10n.t("net.backup_tag_added")
+            case .removed: return L10n.t("net.backup_tag_removed")
+            case .tokenOld: return L10n.t("net.backup_tag_tok_old")
+            case .tokenNew: return L10n.t("net.backup_tag_tok_new")
+            case .kept: return L10n.t("net.backup_tag_kept")
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .added: return .green
+            case .removed: return .red
+            case .tokenOld: return .orange
+            case .tokenNew: return .accentColor
+            case .kept: return .secondary
+            }
+        }
+    }
+
+    private static func canon(_ u: String) -> String {
+        u.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    private static func lookupToken(_ url: String, in map: [String: String]) -> String {
+        if let exact = map[url], !exact.isEmpty { return exact }
+        let ck = canon(url)
+        return map.first(where: { canon($0.key) == ck })?.value ?? ""
+    }
+
+    private static func shortToken(_ tok: String) -> String {
+        let t = tok.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return L10n.t("net.backup_tok_none") }
+        if t.count <= 12 { return "Token: \(t)" }
+        return "Token: \(t.prefix(8))••••\(t.suffix(4))"
+    }
+
+    private func leftRowKind(_ url: String) -> RowDiffKind {
+        let ck = Self.canon(url)
+        guard diff.proposed_relays.contains(where: { Self.canon($0) == ck }) else {
+            return .removed
+        }
+        let oldTok = Self.lookupToken(url, in: diff.current_tokens)
+        let newTok = Self.lookupToken(url, in: diff.proposed_tokens)
+        return oldTok != newTok ? .tokenOld : .kept
+    }
+
+    private func rightRowKind(_ url: String) -> RowDiffKind {
+        let ck = Self.canon(url)
+        guard diff.current_relays.contains(where: { Self.canon($0) == ck }) else {
+            return .added
+        }
+        let oldTok = Self.lookupToken(url, in: diff.current_tokens)
+        let newTok = Self.lookupToken(url, in: diff.proposed_tokens)
+        return oldTok != newTok ? .tokenNew : .kept
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(nsImage: IconCompositor.brandMarkIcon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 42, height: 42)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("net.backup_dlg_title"))
+                        .font(.system(size: 16, weight: .bold))
+                    Text(L10n.t("net.backup_dlg_sub"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                comparisonColumn(
+                    title: L10n.f("net.backup_col_current", diff.current_relays.count),
+                    urls: diff.current_relays,
+                    tokens: diff.current_tokens,
+                    kindFor: leftRowKind
+                )
+
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                comparisonColumn(
+                    title: L10n.f("net.backup_col_proposed", diff.proposed_relays.count),
+                    urls: diff.proposed_relays,
+                    tokens: diff.proposed_tokens,
+                    kindFor: rightRowKind
+                )
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button(L10n.t("net.backup_dlg_mute")) {
+                    onMute()
+                }
+                Spacer()
+                Button(L10n.t("net.backup_dlg_cancel")) {
+                    onCancel()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button(L10n.t("net.backup_dlg_apply")) {
+                    onApply()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 680)
+    }
+
+    @ViewBuilder
+    private func comparisonColumn(
+        title: String,
+        urls: [String],
+        tokens: [String: String],
+        kindFor: @escaping (String) -> RowDiffKind
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            ScrollView {
+                if urls.isEmpty {
+                    Text(L10n.t("net.backup_empty"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(urls.enumerated()), id: \.offset) { _, u in
+                            let kind = kindFor(u)
+                            let tok = Self.lookupToken(u, in: tokens)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(u)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text(kind.label)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(kind.color)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(kind.color.opacity(0.14))
+                                        .clipShape(Capsule())
+                                }
+                                Text(Self.shortToken(tok))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(9)
+                            .background(kind == .kept ? Color.primary.opacity(0.03) : kind.color.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(kind == .kept ? Color.primary.opacity(0.07) : kind.color.opacity(0.28), lineWidth: 1)
+                            )
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+            .frame(minHeight: 180, maxHeight: 260)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+            )
+        }
+        .frame(maxWidth: .infinity)
     }
 }

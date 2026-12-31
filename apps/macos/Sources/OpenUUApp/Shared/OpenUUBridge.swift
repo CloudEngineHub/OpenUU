@@ -17,9 +17,21 @@ struct DiscoveredPeer: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+struct BackupRelayRowItem: Identifiable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var url: String
+    var token: String
+}
+
 struct WanConfigModel: Codable, Equatable, Sendable {
     var coord_url: String
     var relay_url: String
+    var backup_relays: [String]?
+    var backup_relay_tokens: [String: String]?
+    var managed_backup_relays: [String]?
+    var backup_relays_claimed: Bool?
+    var backup_relays_mute_auto_check: Bool?
+    var backup_relays_last_check_ms: UInt64?
     var relay_auth_token: String?
     var enable_public_fallback: Bool
     var allow_insecure_tls: Bool
@@ -27,6 +39,35 @@ struct WanConfigModel: Codable, Equatable, Sendable {
     var allow_direct_interface: Bool?
     var allow_cross_subnet_lan: Bool?
     var lan_only: Bool?
+}
+
+struct BackupRelaysFetchResultModel: Codable, Equatable, Sendable {
+    var ok: Bool = false
+    var added: Int = 0
+    var total: Int = 0
+    var backup_relays: [String] = []
+    var backup_relay_tokens: [String: String] = [:]
+    var managed_backup_relays: [String] = []
+    var backup_relays_claimed: Bool = false
+    var backup_relays_mute_auto_check: Bool = false
+    var backup_relays_last_check_ms: UInt64 = 0
+    var message: String = ""
+    var error: String = ""
+}
+
+struct BackupRelaysDailyCheckResultModel: Codable, Equatable, Identifiable, Sendable {
+    var id: UInt64 { last_check_ms }
+    var checked: Bool = false
+    var auto_claimed: Bool = false
+    var changed: Bool = false
+    var muted: Bool = false
+    var current_relays: [String] = []
+    var current_tokens: [String: String] = [:]
+    var cloud_relays: [String] = []
+    var proposed_relays: [String] = []
+    var proposed_tokens: [String: String] = [:]
+    var proposed_managed_relays: [String] = []
+    var last_check_ms: UInt64 = 0
 }
 
 struct TrustedPeerModel: Codable, Identifiable, Hashable, Sendable {
@@ -527,6 +568,29 @@ final class OpenUUBridge: @unchecked Sendable {
               let json = String(data: data, encoding: .utf8) else { return false }
         return json.withCString { ptr in
             openuu_set_wan_config_json(runtime, ptr) == 0
+        }
+    }
+
+    func fetchBackupRelays(completion: @escaping @Sendable (BackupRelaysFetchResultModel) -> Void) {
+        let box = BackupRelaysCallbackBox(cb: completion)
+        let ctx = Unmanaged.passRetained(box).toOpaque()
+        let rc = openuu_fetch_backup_relays(runtime, openuuBackupRelaysTrampoline, ctx)
+        if rc != 0 {
+            let reclaimed = Unmanaged<BackupRelaysCallbackBox>.fromOpaque(ctx).takeRetainedValue()
+            reclaimed.cb(BackupRelaysFetchResultModel(ok: false, error: "FFI 调用失败 (\(rc))"))
+        }
+    }
+
+    func checkBackupRelaysDaily(
+        forceNow: Bool = false,
+        completion: @escaping @Sendable (BackupRelaysDailyCheckResultModel) -> Void
+    ) {
+        let box = BackupRelaysDailyCallbackBox(cb: completion)
+        let ctx = Unmanaged.passRetained(box).toOpaque()
+        let rc = openuu_check_backup_relays_daily(runtime, forceNow, openuuBackupRelaysDailyTrampoline, ctx)
+        if rc != 0 {
+            let reclaimed = Unmanaged<BackupRelaysDailyCallbackBox>.fromOpaque(ctx).takeRetainedValue()
+            reclaimed.cb(BackupRelaysDailyCheckResultModel())
         }
     }
 
@@ -1040,6 +1104,52 @@ private func openuuDiagResultTrampoline(ctx: UnsafeMutableRawPointer?, jsonPtr: 
     if let data = str.data(using: .utf8),
        let report = try? JSONDecoder().decode(LinkDiagReportModel.self, from: data) {
         bridge.onDiagResult?(report)
+    }
+}
+
+private final class BackupRelaysCallbackBox: @unchecked Sendable {
+    let cb: @Sendable (BackupRelaysFetchResultModel) -> Void
+    init(cb: @escaping @Sendable (BackupRelaysFetchResultModel) -> Void) {
+        self.cb = cb
+    }
+}
+
+private func openuuBackupRelaysTrampoline(ctx: UnsafeMutableRawPointer?, jsonPtr: UnsafePointer<CChar>?) {
+    guard let ctx else { return }
+    let box = Unmanaged<BackupRelaysCallbackBox>.fromOpaque(ctx).takeRetainedValue()
+    guard let jsonPtr else {
+        box.cb(BackupRelaysFetchResultModel(ok: false, error: "空响应"))
+        return
+    }
+    let str = String(cString: jsonPtr)
+    if let data = str.data(using: .utf8),
+       let parsed = try? JSONDecoder().decode(BackupRelaysFetchResultModel.self, from: data) {
+        box.cb(parsed)
+    } else {
+        box.cb(BackupRelaysFetchResultModel(ok: false, error: str))
+    }
+}
+
+private final class BackupRelaysDailyCallbackBox: @unchecked Sendable {
+    let cb: @Sendable (BackupRelaysDailyCheckResultModel) -> Void
+    init(cb: @escaping @Sendable (BackupRelaysDailyCheckResultModel) -> Void) {
+        self.cb = cb
+    }
+}
+
+private func openuuBackupRelaysDailyTrampoline(ctx: UnsafeMutableRawPointer?, jsonPtr: UnsafePointer<CChar>?) {
+    guard let ctx else { return }
+    let box = Unmanaged<BackupRelaysDailyCallbackBox>.fromOpaque(ctx).takeRetainedValue()
+    guard let jsonPtr else {
+        box.cb(BackupRelaysDailyCheckResultModel())
+        return
+    }
+    let str = String(cString: jsonPtr)
+    if let data = str.data(using: .utf8),
+       let parsed = try? JSONDecoder().decode(BackupRelaysDailyCheckResultModel.self, from: data) {
+        box.cb(parsed)
+    } else {
+        box.cb(BackupRelaysDailyCheckResultModel())
     }
 }
 

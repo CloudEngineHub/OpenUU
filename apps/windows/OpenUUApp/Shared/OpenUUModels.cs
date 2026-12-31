@@ -152,6 +152,24 @@ public sealed class WanConfigModel : IEquatable<WanConfigModel>
     [JsonPropertyName("relay_url")]
     public string RelayUrl { get; set; } = "https://openuu-relay.1kb.ren";
 
+    [JsonPropertyName("backup_relays")]
+    public List<string> BackupRelays { get; set; } = new();
+
+    [JsonPropertyName("backup_relay_tokens")]
+    public Dictionary<string, string> BackupRelayTokens { get; set; } = new();
+
+    [JsonPropertyName("managed_backup_relays")]
+    public List<string> ManagedBackupRelays { get; set; } = new();
+
+    [JsonPropertyName("backup_relays_claimed")]
+    public bool BackupRelaysClaimed { get; set; }
+
+    [JsonPropertyName("backup_relays_mute_auto_check")]
+    public bool BackupRelaysMuteAutoCheck { get; set; }
+
+    [JsonPropertyName("backup_relays_last_check_ms")]
+    public ulong BackupRelaysLastCheckMs { get; set; }
+
     [JsonPropertyName("relay_auth_token")]
     public string? RelayAuthToken { get; set; } = "openuu-public-relay-fair-use";
 
@@ -175,6 +193,9 @@ public sealed class WanConfigModel : IEquatable<WanConfigModel>
         if (other is null) return false;
         return CoordUrl == other.CoordUrl &&
                RelayUrl == other.RelayUrl &&
+               BackupRelays.SequenceEqual(other.BackupRelays) &&
+               BackupRelayTokens.Count == other.BackupRelayTokens.Count &&
+               BackupRelayTokens.All(kv => other.BackupRelayTokens.TryGetValue(kv.Key, out var v) && v == kv.Value) &&
                (RelayAuthToken ?? "") == (other.RelayAuthToken ?? "") &&
                EnablePublicFallback == other.EnablePublicFallback &&
                AllowInsecureTls == other.AllowInsecureTls;
@@ -189,7 +210,79 @@ public sealed class WanConfigModel : IEquatable<WanConfigModel>
 
     public override bool Equals(object? obj) => Equals(obj as WanConfigModel);
     public override int GetHashCode() =>
-        HashCode.Combine(CoordUrl, RelayUrl, RelayAuthToken ?? "", EnablePublicFallback, AllowInsecureTls, AllowDirectInterface, AllowCrossSubnetLan, LanOnly);
+        HashCode.Combine(CoordUrl, RelayUrl, BackupRelays.Count, RelayAuthToken ?? "", EnablePublicFallback, AllowInsecureTls, AllowDirectInterface, AllowCrossSubnetLan, LanOnly);
+}
+
+public sealed class BackupRelaysFetchResultModel
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("added")]
+    public int Added { get; set; }
+
+    [JsonPropertyName("total")]
+    public int Total { get; set; }
+
+    [JsonPropertyName("backup_relays")]
+    public List<string> BackupRelays { get; set; } = new();
+
+    [JsonPropertyName("backup_relay_tokens")]
+    public Dictionary<string, string> BackupRelayTokens { get; set; } = new();
+
+    [JsonPropertyName("managed_backup_relays")]
+    public List<string> ManagedBackupRelays { get; set; } = new();
+
+    [JsonPropertyName("backup_relays_claimed")]
+    public bool BackupRelaysClaimed { get; set; }
+
+    [JsonPropertyName("backup_relays_mute_auto_check")]
+    public bool BackupRelaysMuteAutoCheck { get; set; }
+
+    [JsonPropertyName("backup_relays_last_check_ms")]
+    public ulong BackupRelaysLastCheckMs { get; set; }
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = "";
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
+}
+
+public sealed class BackupRelaysDailyCheckResultModel
+{
+    [JsonPropertyName("checked")]
+    public bool Checked { get; set; }
+
+    [JsonPropertyName("auto_claimed")]
+    public bool AutoClaimed { get; set; }
+
+    [JsonPropertyName("changed")]
+    public bool Changed { get; set; }
+
+    [JsonPropertyName("muted")]
+    public bool Muted { get; set; }
+
+    [JsonPropertyName("current_relays")]
+    public List<string> CurrentRelays { get; set; } = new();
+
+    [JsonPropertyName("current_tokens")]
+    public Dictionary<string, string> CurrentTokens { get; set; } = new();
+
+    [JsonPropertyName("cloud_relays")]
+    public List<string> CloudRelays { get; set; } = new();
+
+    [JsonPropertyName("proposed_relays")]
+    public List<string> ProposedRelays { get; set; } = new();
+
+    [JsonPropertyName("proposed_tokens")]
+    public Dictionary<string, string> ProposedTokens { get; set; } = new();
+
+    [JsonPropertyName("proposed_managed_relays")]
+    public List<string> ProposedManagedRelays { get; set; } = new();
+
+    [JsonPropertyName("last_check_ms")]
+    public ulong LastCheckMs { get; set; }
 }
 
 public sealed class TrustedPeerModel

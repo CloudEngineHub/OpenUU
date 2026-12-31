@@ -2251,6 +2251,10 @@ private class PerDisplayInputInjector(
         )
     }
 
+    private var heldInjectedKeyCode: Int = 0
+    private var heldInjectedDownTime: Long = 0L
+    private var heldInjectedRepeatCount: Int = 0
+
     fun injectMacKey(displayId: Int, macKeyCode: Int, isDown: Boolean, macModifiers: Int) {
         val androidKey = mapMacKeyToAndroidKeyCode(macKeyCode) ?: return
         var meta = 0
@@ -2267,12 +2271,39 @@ private class PerDisplayInputInjector(
         handler.post {
             val now = SystemClock.uptimeMillis()
             val action = if (isDown) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+            val downTime: Long
+            val repeatCount: Int
+            if (isDown) {
+                if (heldInjectedKeyCode == androidKey && heldInjectedDownTime > 0L) {
+                    heldInjectedRepeatCount += 1
+                    downTime = heldInjectedDownTime
+                    repeatCount = heldInjectedRepeatCount
+                } else {
+                    heldInjectedKeyCode = androidKey
+                    heldInjectedDownTime = now
+                    heldInjectedRepeatCount = 0
+                    downTime = now
+                    repeatCount = 0
+                }
+            } else {
+                downTime = if (heldInjectedKeyCode == androidKey && heldInjectedDownTime > 0L) {
+                    heldInjectedDownTime
+                } else {
+                    now
+                }
+                repeatCount = 0
+                if (heldInjectedKeyCode == androidKey) {
+                    heldInjectedKeyCode = 0
+                    heldInjectedDownTime = 0L
+                    heldInjectedRepeatCount = 0
+                }
+            }
             val ev = KeyEvent(
-                now,
+                downTime,
                 now,
                 action,
                 androidKey,
-                0,
+                repeatCount,
                 meta,
                 KeyCharacterMap.VIRTUAL_KEYBOARD,
                 0,

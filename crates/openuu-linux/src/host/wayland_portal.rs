@@ -47,6 +47,7 @@ pub enum PortalInputCmd {
     Key {
         cg_keycode: u32,
         is_down: bool,
+        is_repeat: bool,
         wire_modifiers: u32,
     },
     TextCommit {
@@ -334,6 +335,7 @@ async fn portal_session_task(
             PortalInputCmd::Key {
                 cg_keycode,
                 is_down,
+                is_repeat,
                 wire_modifiers,
             } => {
                 let Some(evdev) = cg_keycode_to_evdev(cg_keycode) else {
@@ -365,6 +367,11 @@ async fn portal_session_task(
                     if meta {
                         let _ = rd
                             .notify_keyboard_keycode(&session, KEY_LEFTMETA, KeyState::Pressed)
+                            .await;
+                    }
+                    if is_repeat {
+                        let _ = rd
+                            .notify_keyboard_keycode(&session, evdev as i32, KeyState::Released)
                             .await;
                     }
                 }

@@ -648,6 +648,7 @@ final class MobileSessionViewModel: ObservableObject {
         #if !OPENUU_APP_STORE
         updater.startScheduledChecks()
         #endif
+        startScheduledBackupRelayChecks()
 
         checkAndStartE2EIfConfigured()
     }
@@ -1911,13 +1912,24 @@ final class MobileSessionViewModel: ObservableObject {
         stickyModifiers ^= bit
     }
 
-    func sendKeyTap(keyCode: UInt32, explicitModifiers: UInt32? = nil, isRepeat: Bool = false) {
+    func clearStickyModifiersIfNeeded() {
+        if stickyModifiers != 0 {
+            stickyModifiers = 0
+        }
+    }
+
+    func sendKeyTap(
+        keyCode: UInt32,
+        explicitModifiers: UInt32? = nil,
+        isRepeat: Bool = false,
+        preserveStickyModifiers: Bool = false
+    ) {
         let winID = activeWindowIDBox.value
         guard winID != 0 else { return }
         let mods = explicitModifiers ?? stickyModifiers
         bridge.sendKey(windowID: winID, keyCode: keyCode, isDown: true, isRepeat: isRepeat, modifiers: mods)
         bridge.sendKey(windowID: winID, keyCode: keyCode, isDown: false, isRepeat: false, modifiers: mods)
-        if !isRepeat && explicitModifiers == nil && stickyModifiers != 0 {
+        if !preserveStickyModifiers && !isRepeat && explicitModifiers == nil && stickyModifiers != 0 {
             stickyModifiers = 0
         }
     }
@@ -2058,6 +2070,176 @@ final class MobileSessionViewModel: ObservableObject {
             appendLog(L10n.f("vm.log_wan_saved", cfg.coord_url))
         } else {
             appendLog(L10n.t("vm.log_wan_failed"))
+        }
+    }
+
+    @Published var isFetchingBackupRelays: Bool = false
+    @Published var pendingBackupRelayProposal: (config: WanConfigModel, cloudUrls: [String])? = nil
+    private var backupRelayDailyTask: Task<Void, Never>?
+
+    func startScheduledBackupRelayChecks() {
+        backupRelayDailyTask?.cancel()
+        backupRelayDailyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard let self, !Task.isCancelled else { return }
+            await self.runDailyBackupRelayCheckIfDue()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6 * 3600))
+                guard !Task.isCancelled else { break }
+                await self.runDailyBackupRelayCheckIfDue()
+            }
+        }
+    }
+
+    private static func computeMergedBackupConfig(
+        base: WanConfigModel,
+        relaysArr: [[String: Any]]
+    ) -> (mergedCfg: WanConfigModel, cloudUrls: [String], hasDiff: Bool) {
+        var cloudUrls: [String] = []
+        var cloudTokens: [String: String] = [:]
+        for item in relaysArr {
+            guard let u = (item["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else { continue }
+            cloudUrls.append(u)
+            if let tok = (item["auth_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+                cloudTokens[u.lowercased()] = tok
+            }
+        }
+        let oldManaged = Set((base.managed_backup_relays ?? []).map { $0.lowercased() })
+        let nextManagedSet = Set(cloudUrls.map { $0.lowercased() })
+        let existingTokens = base.backup_relay_tokens ?? [:]
+
+        var merged: [String] = []
+        var mergedTokens: [String: String] = [:]
+        var seen = Set<String>()
+        for item in (base.backup_relays ?? []) {
+            let t = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            let key = t.lowercased()
+            if oldManaged.contains(key) && !nextManagedSet.contains(key) { continue }
+            if seen.insert(key).inserted {
+                merged.append(t)
+                if let ct = cloudTokens[key] {
+                    mergedTokens[t] = ct
+                } else if let et = existingTokens[t], !et.isEmpty {
+                    mergedTokens[t] = et
+                }
+            }
+        }
+        for c in cloudUrls {
+            let key = c.lowercased()
+            if seen.insert(key).inserted {
+                merged.append(c)
+                if let ct = cloudTokens[key] {
+                    mergedTokens[c] = ct
+                }
+            }
+        }
+        let curClean = (base.backup_relays ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let curToks = (base.backup_relay_tokens ?? [:]).filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let hasDiff = curClean.map({ $0.lowercased() }) != merged.map({ $0.lowercased() }) || curToks != mergedTokens
+
+        var out = base
+        out.backup_relays = merged
+        out.backup_relay_tokens = mergedTokens
+        out.managed_backup_relays = cloudUrls
+        out.backup_relays_claimed = true
+        return (out, cloudUrls, hasDiff)
+    }
+
+    func runDailyBackupRelayCheckIfDue() async {
+        guard !isFetchingBackupRelays, pendingBackupRelayProposal == nil else { return }
+        let cfg = wanConfig
+        if cfg.lan_only ?? false { return }
+        let claimed = cfg.backup_relays_claimed ?? false
+        if claimed && (cfg.backup_relays_mute_auto_check ?? false) { return }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let lastMs = cfg.backup_relays_last_check_ms ?? 0
+        if claimed && lastMs > 0 && nowMs >= lastMs && (nowMs - lastMs) < 24 * 3600 * 1000 {
+            return
+        }
+        let coordBase = cfg.coord_url.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !coordBase.isEmpty, let url = URL(string: "\(coordBase)/v1/relay-pool") else { return }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.0
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let relaysArr = obj["relays"] as? [[String: Any]] else { return }
+
+        var stamped = wanConfig
+        stamped.backup_relays_last_check_ms = nowMs
+        let (mergedCfg, cloudUrls, hasDiff) = Self.computeMergedBackupConfig(base: stamped, relaysArr: relaysArr)
+        if !claimed {
+            _ = bridge.setWanConfig(mergedCfg)
+            wanConfig = mergedCfg
+            refreshIdentityAndDeviceBook()
+            return
+        }
+        _ = bridge.setWanConfig(stamped)
+        wanConfig = stamped
+        if hasDiff {
+            pendingBackupRelayProposal = (config: mergedCfg, cloudUrls: cloudUrls)
+        }
+    }
+
+    func applyPendingBackupRelayProposal() {
+        guard var prop = pendingBackupRelayProposal?.config else { return }
+        pendingBackupRelayProposal = nil
+        prop.backup_relays_mute_auto_check = false
+        prop.backup_relays_last_check_ms = UInt64(Date().timeIntervalSince1970 * 1000)
+        saveWanConfig(prop)
+    }
+
+    func muteBackupRelayDailyChecks() {
+        pendingBackupRelayProposal = nil
+        var muted = wanConfig
+        muted.backup_relays_mute_auto_check = true
+        _ = bridge.setWanConfig(muted)
+        wanConfig = muted
+    }
+
+    func fetchLatestBackupRelays(
+        draft: WanConfigModel? = nil
+    ) async -> Result<[String], Error> {
+        guard !isFetchingBackupRelays else {
+            return .success(wanConfig.backup_relays ?? [])
+        }
+        let baseCfg = draft ?? wanConfig
+        let coordBase = baseCfg.coord_url.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !coordBase.isEmpty, !(baseCfg.lan_only ?? false),
+              let url = URL(string: "\(coordBase)/v1/relay-pool") else {
+            return .failure(NSError(domain: "OpenUU", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Coord URL"]))
+        }
+
+        isFetchingBackupRelays = true
+        defer { isFetchingBackupRelays = false }
+
+        do {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["ok"] as? Bool) == true,
+                  let relaysArr = obj["relays"] as? [[String: Any]] else {
+                throw NSError(domain: "OpenUU", code: -2, userInfo: [NSLocalizedDescriptionKey: "Relay pool unavailable"])
+            }
+            var (mergedCfg, _, _) = Self.computeMergedBackupConfig(base: baseCfg, relaysArr: relaysArr)
+            mergedCfg.backup_relays_mute_auto_check = false
+            mergedCfg.backup_relays_last_check_ms = UInt64(Date().timeIntervalSince1970 * 1000)
+            _ = bridge.setWanConfig(mergedCfg)
+            wanConfig = mergedCfg
+            if let snap = bridge.getIdentitySnapshot() {
+                identity = snap
+                wanConfig = snap.wan_config
+            }
+            return .success(mergedCfg.backup_relays ?? [])
+        } catch {
+            return .failure(error)
         }
     }
 

@@ -422,10 +422,10 @@ impl HostSessionCoordinator {
                 window_id,
                 key_code,
                 is_down,
+                is_repeat,
                 modifiers,
-                ..
             } => {
-                self.handle_key(window_id, key_code, is_down, modifiers);
+                self.handle_key(window_id, key_code, is_down, is_repeat, modifiers);
                 self.notify_capture_wakeup();
             }
             ControlEvent::TextCommit { window_id, text } => {
@@ -947,16 +947,23 @@ impl HostSessionCoordinator {
         }
     }
 
-    fn handle_key(&self, window_id: u32, key_code: u32, is_down: bool, modifiers: u32) {
+    fn handle_key(
+        &self,
+        window_id: u32,
+        key_code: u32,
+        is_down: bool,
+        is_repeat: bool,
+        modifiers: u32,
+    ) {
         if let Some(x11) = self.ensure_x11() {
-            if is_down && window_id != 0 && window_id != FULL_DESKTOP_WINDOW_ID {
+            if is_down && !is_repeat && window_id != 0 && window_id != FULL_DESKTOP_WINDOW_ID {
                 x11.focus_and_unminimize_window(window_id);
             }
-            x11.inject_key(key_code, is_down, modifiers);
+            x11.inject_key(key_code, is_down, is_repeat, modifiers);
             return;
         }
 
-        if is_down && window_id != 0 && window_id != FULL_DESKTOP_WINDOW_ID {
+        if is_down && !is_repeat && window_id != 0 && window_id != FULL_DESKTOP_WINDOW_ID {
             if let Some(gnome) = self.ensure_gnome() {
                 gnome.focus_window(window_id);
             }
@@ -966,6 +973,7 @@ impl HostSessionCoordinator {
                 portal.send_input(PortalInputCmd::Key {
                     cg_keycode: key_code,
                     is_down,
+                    is_repeat,
                     wire_modifiers: modifiers,
                 });
             }
@@ -1039,8 +1047,8 @@ impl HostSessionCoordinator {
                 &app_id,
                 move |wid, x, y, w, h| x11_mr.move_resize_window(wid, x, y, w, h),
                 move |cg, mods| {
-                    x11_key.inject_key(cg, true, mods);
-                    x11_key.inject_key(cg, false, mods);
+                    x11_key.inject_key(cg, true, false, mods);
+                    x11_key.inject_key(cg, false, false, mods);
                 },
             );
         } else if let Some(gnome) = self.ensure_gnome() {
@@ -1053,8 +1061,8 @@ impl HostSessionCoordinator {
                 &app_id,
                 move |wid, x, y, w, h| g_mr.move_resize_window(wid, x, y, w, h),
                 |cg, mods| {
-                    self.handle_key(spec.target_window_id, cg, true, mods);
-                    self.handle_key(spec.target_window_id, cg, false, mods);
+                    self.handle_key(spec.target_window_id, cg, true, false, mods);
+                    self.handle_key(spec.target_window_id, cg, false, false, mods);
                 },
             );
         }
@@ -1067,8 +1075,8 @@ impl HostSessionCoordinator {
             self.mobile_vp.restore_all(
                 move |wid, x, y, w, h| x_mr.move_resize_window(wid, x, y, w, h),
                 move |cg, mods| {
-                    x_key.inject_key(cg, true, mods);
-                    x_key.inject_key(cg, false, mods);
+                    x_key.inject_key(cg, true, false, mods);
+                    x_key.inject_key(cg, false, false, mods);
                 },
             );
         } else if let Some(gnome) = self.ensure_gnome() {

@@ -159,6 +159,9 @@ final class DragOutTransferCoordinator {
         var placeholderURL: URL?
         var placeholderBookmark: Data?
         var isClaimedByDragOut: Bool
+        var isDirectory: Bool = false
+        var customCancelHandler: (@MainActor () -> Void)? = nil
+        var onFinalizedURL: (@MainActor (URL) -> Void)? = nil
         var showInHUD: Bool
         var hudRevealTask: Task<Void, Never>?
         var hudDismissTask: Task<Void, Never>?
@@ -180,6 +183,58 @@ final class DragOutTransferCoordinator {
         } else {
             OpenUUBridge.cancelIncomingBlob(blobID: blobID)
         }
+    }
+
+    // MARK: - External File Manager Promise Lifecycle
+
+    func registerExternalPromisedTransfer(
+        blobID: String,
+        filename: String,
+        totalBytes: UInt64,
+        isDirectory: Bool,
+        placeholderURL: URL,
+        bookmark: Data?,
+        onCancel: @escaping @MainActor () -> Void,
+        onFinalizedURL: (@MainActor (URL) -> Void)? = nil
+    ) {
+        let cleanName = filename.isEmpty ? (isDirectory ? "Folder" : "file.bin") : filename
+        let now = CFAbsoluteTimeGetCurrent()
+        records[blobID] = TransferRecord(
+            blobID: blobID,
+            filename: cleanName,
+            receivedBytes: 0,
+            totalBytes: totalBytes,
+            speedBytesPerSec: 0,
+            lastSampleTime: now,
+            lastSampleBytes: 0,
+            phase: .transferring,
+            inboxCompletedURL: nil,
+            placeholderURL: nil,
+            placeholderBookmark: nil,
+            isClaimedByDragOut: true,
+            isDirectory: isDirectory,
+            customCancelHandler: onCancel,
+            onFinalizedURL: onFinalizedURL,
+            showInHUD: false,
+            hudRevealTask: nil,
+            hudDismissTask: nil
+        )
+        attachPlaceholder(blobID: blobID, placeholderURL: placeholderURL, bookmark: bookmark)
+    }
+
+    func cancelExternalTransferSilently(blobID: String) {
+        promiseDelegates[blobID]?.setCancelledOrFailed()
+        guard var rec = records[blobID] else { return }
+        rec.hudRevealTask?.cancel()
+        rec.hudRevealTask = nil
+        rec.hudDismissTask?.cancel()
+        rec.hudDismissTask = nil
+        rec.phase = .cancelled
+        cleanupPlaceholderIfPresent(for: &rec)
+        if let inboxURL = rec.inboxCompletedURL {
+            try? FileManager.default.removeItem(at: inboxURL.deletingLastPathComponent())
+        }
+        removeRecord(blobID: blobID)
     }
 
     // MARK: - Incoming Stream Lifecycle (called from RemotePeerSession)
@@ -459,7 +514,14 @@ final class DragOutTransferCoordinator {
         inboxURL: URL,
         preferredFilename: String
     ) {
-        swapPlaceholderToFinal(placeholderURL: placeholderURL, bookmark: nil, inboxURL: inboxURL, preferredFilename: preferredFilename)
+        let isDir = records[blobID]?.isDirectory ?? false
+        _ = swapPlaceholderToFinal(
+            placeholderURL: placeholderURL,
+            bookmark: nil,
+            inboxURL: inboxURL,
+            preferredFilename: preferredFilename,
+            isDirectory: isDir
+        )
         if let rec = records[blobID], rec.showInHUD {
             refreshHUD()
             scheduleAutoDismiss(blobID: blobID, afterMs: 1500)
@@ -469,46 +531,56 @@ final class DragOutTransferCoordinator {
     }
 
     func cancelTransfer(blobID: String) {
-        invokeCancelIncomingBlob(blobID)
-        promiseDelegates[blobID]?.setCancelledOrFailed()
-        guard var rec = records[blobID] else { return }
-        rec.hudRevealTask?.cancel()
-        rec.hudRevealTask = nil
-        rec.hudDismissTask?.cancel()
-        rec.hudDismissTask = nil
-        rec.phase = .cancelled
-        cleanupPlaceholderIfPresent(for: &rec)
-        if let inboxURL = rec.inboxCompletedURL {
-            try? FileManager.default.removeItem(at: inboxURL.deletingLastPathComponent())
+        let customCancel = records[blobID]?.customCancelHandler
+        if customCancel == nil {
+            invokeCancelIncomingBlob(blobID)
         }
-        removeRecord(blobID: blobID)
+        promiseDelegates[blobID]?.setCancelledOrFailed()
+        if var rec = records[blobID] {
+            rec.hudRevealTask?.cancel()
+            rec.hudRevealTask = nil
+            rec.hudDismissTask?.cancel()
+            rec.hudDismissTask = nil
+            rec.phase = .cancelled
+            cleanupPlaceholderIfPresent(for: &rec)
+            if let inboxURL = rec.inboxCompletedURL {
+                try? FileManager.default.removeItem(at: inboxURL.deletingLastPathComponent())
+            }
+            removeRecord(blobID: blobID)
+        }
+        customCancel?()
     }
 
     private func finalizePlaceholderWithCompletedFile(blobID: String, inboxURL: URL) {
         guard var rec = records[blobID] else { return }
         let pURL = rec.placeholderURL
         let bmk = rec.placeholderBookmark
+        let finalizedCallback = rec.onFinalizedURL
         rec.placeholderURL = nil
         rec.placeholderBookmark = nil
         records[blobID] = rec
 
-        swapPlaceholderToFinal(
+        let finalURL = swapPlaceholderToFinal(
             placeholderURL: pURL,
             bookmark: bmk,
             inboxURL: inboxURL,
-            preferredFilename: rec.filename
+            preferredFilename: rec.filename,
+            isDirectory: rec.isDirectory
         )
+        finalizedCallback?(finalURL)
 
         ensureShownInHUD(blobID: blobID)
         scheduleAutoDismiss(blobID: blobID, afterMs: 1800)
     }
 
+    @discardableResult
     private func swapPlaceholderToFinal(
         placeholderURL: URL?,
         bookmark: Data?,
         inboxURL: URL,
-        preferredFilename: String
-    ) {
+        preferredFilename: String,
+        isDirectory: Bool
+    ) -> URL {
         let fm = FileManager.default
         var resolvedPlaceholder = placeholderURL
         if let bookmark {
@@ -531,11 +603,15 @@ final class DragOutTransferCoordinator {
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
         }
 
-        // Remove `.downloading` placeholder first, then move completed file into its final non-colliding name.
+        // Remove `.downloading` placeholder first, then move completed file/folder into its final non-colliding name.
         if let p = resolvedPlaceholder {
             try? fm.removeItem(at: p)
         }
-        let finalURL = Self.uniqueDestinationURL(in: targetDir, preferredName: preferredFilename)
+        let finalURL = Self.uniqueDestinationURL(
+            in: targetDir,
+            preferredName: preferredFilename,
+            isDirectory: isDirectory
+        )
         do {
             try fm.moveItem(at: inboxURL, to: finalURL)
         } catch {
@@ -543,6 +619,7 @@ final class DragOutTransferCoordinator {
             try? fm.removeItem(at: inboxURL)
         }
         try? fm.removeItem(at: inboxURL.deletingLastPathComponent())
+        return finalURL
     }
 
     private func cleanupPlaceholderIfPresent(for rec: inout TransferRecord) {
@@ -617,7 +694,10 @@ final class DragOutTransferCoordinator {
 
     // MARK: - Helpers
 
-    static func iconForFilename(_ filename: String) -> NSImage {
+    static func iconForFilename(_ filename: String, isDirectory: Bool = false) -> NSImage {
+        if isDirectory {
+            return NSWorkspace.shared.icon(for: .folder)
+        }
         let ext = (filename as NSString).pathExtension
         if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
             return NSWorkspace.shared.icon(for: utType)
@@ -625,15 +705,19 @@ final class DragOutTransferCoordinator {
         return NSWorkspace.shared.icon(for: .data)
     }
 
-    private static func uniqueDestinationURL(in directory: URL, preferredName: String) -> URL {
+    static func uniqueDestinationURL(
+        in directory: URL,
+        preferredName: String,
+        isDirectory: Bool = false
+    ) -> URL {
         let fm = FileManager.default
         let candidate = directory.appendingPathComponent(preferredName)
         if !fm.fileExists(atPath: candidate.path) {
             return candidate
         }
         let nsName = preferredName as NSString
-        let ext = nsName.pathExtension
-        let stem = nsName.deletingPathExtension
+        let ext = isDirectory ? "" : nsName.pathExtension
+        let stem = isDirectory ? preferredName : nsName.deletingPathExtension
         for idx in 2...999 {
             let nextName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
             let nextURL = directory.appendingPathComponent(nextName)
@@ -824,7 +908,7 @@ private final class TransferRowView: NSView {
     }
 
     func configure(with rec: DragOutTransferCoordinator.TransferRecord) {
-        iconView.image = DragOutTransferCoordinator.iconForFilename(rec.filename)
+        iconView.image = DragOutTransferCoordinator.iconForFilename(rec.filename, isDirectory: rec.isDirectory)
         titleLabel.stringValue = rec.filename
 
         let fraction: CGFloat
@@ -868,6 +952,9 @@ private final class TransferRowView: NSView {
     }
 
     private static func formatBytes(_ bytes: UInt64) -> String {
+        if bytes == 0 {
+            return "0 KB"
+        }
         let kb = Double(bytes) / 1024.0
         if kb < 1024.0 {
             return String(format: "%.0f KB", max(1, kb))

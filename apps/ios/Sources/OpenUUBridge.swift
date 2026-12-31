@@ -162,9 +162,21 @@ struct DiscoveredPeer: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+struct MobileBackupRelayRow: Identifiable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var url: String
+    var token: String
+}
+
 struct WanConfigModel: Codable, Equatable, Sendable {
     var coord_url: String
     var relay_url: String
+    var backup_relays: [String]?
+    var backup_relay_tokens: [String: String]?
+    var managed_backup_relays: [String]?
+    var backup_relays_claimed: Bool?
+    var backup_relays_mute_auto_check: Bool?
+    var backup_relays_last_check_ms: UInt64?
     var relay_auth_token: String?
     var enable_public_fallback: Bool
     var allow_insecure_tls: Bool
@@ -174,6 +186,12 @@ struct WanConfigModel: Codable, Equatable, Sendable {
     static let `default` = WanConfigModel(
         coord_url: OpenUUConstants.defaultCoordURL,
         relay_url: OpenUUConstants.defaultRelayURL,
+        backup_relays: [],
+        backup_relay_tokens: [:],
+        managed_backup_relays: [],
+        backup_relays_claimed: false,
+        backup_relays_mute_auto_check: false,
+        backup_relays_last_check_ms: 0,
         relay_auth_token: "",
         enable_public_fallback: true,
         allow_insecure_tls: false,

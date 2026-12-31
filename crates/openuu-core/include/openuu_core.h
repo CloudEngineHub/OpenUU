@@ -128,8 +128,31 @@ void openuu_notify_network_change(OpenUURuntime *rt);
 /// Caller must free with `openuu_free_string`.
 char *openuu_get_identity_json(OpenUURuntime *rt);
 
-/// Updates and persists WAN configuration (`coord_url`, `relay_url`, `enable_public_fallback`, `allow_insecure_tls`).
+/// Updates and persists WAN configuration (`coord_url`, `relay_url`, `backup_relays`, `enable_public_fallback`, `allow_insecure_tls`).
 int32_t openuu_set_wan_config_json(OpenUURuntime *rt, const char *wan_json);
+
+/// Asynchronously fetches the latest cloud-dispatched backup relay nodes from `<coord_url>/v1/relay-pool`,
+/// merges them into `wan_config.backup_relays` (replacing retired cloud entries while preserving user entries),
+/// resets `backup_relays_mute_auto_check = false` (resuming daily checks), persists `identity.json`,
+/// and invokes `on_result(user_ctx, result_json)`.
+int32_t openuu_fetch_backup_relays(
+    OpenUURuntime *rt,
+    OpenUUStatusCallback on_result,
+    void *user_ctx
+);
+
+/// Performs the scheduled daily backup-relay check (every 24h unless `force_now` is true):
+/// - If never claimed yet (`!backup_relays_claimed`), silently auto-claims once.
+/// - If muted (`backup_relays_mute_auto_check`), skips immediately.
+/// - If >= 24h elapsed since `backup_relays_last_check_ms`, fetches `<coord_url>/v1/relay-pool`,
+///   updates `backup_relays_last_check_ms`, and reports `changed = true` with `proposed_relays` /
+///   `proposed_tokens` WITHOUT overwriting `backup_relays` so the UI can prompt (修改 / 取消 / 不再提醒).
+int32_t openuu_check_backup_relays_daily(
+    OpenUURuntime *rt,
+    bool force_now,
+    OpenUUStatusCallback on_result,
+    void *user_ctx
+);
 
 /// Removes a trusted peer by `device_id` (revoking passwordless reconnect). Returns 0 if removed.
 int32_t openuu_remove_trusted_peer(OpenUURuntime *rt, const char *device_id);

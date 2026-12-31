@@ -14,6 +14,18 @@ final class RemoteProxyNSWindow: NSWindow {
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             MainPanelCoordinator.shared.markRemoteWindowFocusRequested()
+            // Right-clicking an inactive app's window on macOS does not activate `NSApp` automatically;
+            // activate `OpenUUProxy` so `hidesOnDeactivate` context-menu popovers order front reliably.
+            if (event.type == .rightMouseDown || event.type == .otherMouseDown) && !NSApp.isActive {
+                if #available(macOS 14.0, *) {
+                    NSApp.activate()
+                } else {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                if !isFloatingPopover && !isKeyWindow {
+                    makeKeyAndOrderFront(nil)
+                }
+            }
         default:
             break
         }
@@ -1218,7 +1230,10 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
     var remoteWindowID: UInt32 = 0 {
         willSet {
-            if newValue != remoteWindowID { releaseTrackedMouseButtons() }
+            if newValue != remoteWindowID {
+                multiClickAnchor = nil
+                releaseTrackedMouseButtons()
+            }
         }
         didSet {
             hoverBar.setFullDesktopMode(remoteWindowID == MultiWindowCaptureManager.fullDesktopWindowID)
@@ -1255,6 +1270,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private var hudIdleTimer: Timer?
     private var isHoverBarVisible = false
     private var lastHoverSentAt: CFAbsoluteTime = 0
+    private var trailingHoverTask: Task<Void, Never>?
+    private var pendingTrailingHover: (x: Float, y: Float, modifiers: UInt32)?
     private var pendingDragOutItems: [DragOutItemDescriptor] = []
     private var activeDraggedOutBlobIDs: [String] = []
     private var lastDragEvent: NSEvent?
@@ -1265,14 +1282,39 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let hadCommand: Bool
     }
 
+    /// Grace period before synthesizing a missing `mouseUp` when `NSEvent.pressedMouseButtons` clears without
+    /// an AppKit `mouseUp` delivery. Must exceed macOS Three-Finger Drag's ~0.8s finger-lift reposition latch
+    /// (`TrackpadThreeFingerDrag = 1`) so multi-sweep trackpad drags across wide windows are never cut short.
+    static let stuckMouseReleaseGraceSeconds: CFAbsoluteTime = 1.15
+
+    /// Remote logical-point radius within which AppKit-validated multi-clicks (`event.clickCount >= 2`) coalesce
+    /// to Click 1's anchor point so remote toolkits that ignore `kCGMouseEventClickState` and enforce a strict
+    /// 4px `mouseDoubleClickDistance` (e.g. Qt 6 / WeChat and Chromium) reliably register double-clicks even on
+    /// scaled proxy windows or MacBook Tap-to-Click trackpads.
+    static let multiClickCoalesceRadiusPt: Float = 16.0
+    static let postClickHoverDeadzonePt: Float = 12.0
+
+    private struct MultiClickAnchor {
+        let windowID: UInt32
+        let button: UInt32
+        let x: Float
+        let y: Float
+        var lastEventAt: CFAbsoluteTime
+    }
+
     private var lastClickWindowPoint: NSPoint?
+    private var multiClickAnchor: MultiClickAnchor?
     private struct MousePress {
         let windowID: UInt32
+        let rawStartX: Float
+        let rawStartY: Float
         var x: Float
         var y: Float
         let clicks: UInt32
         var sawPhysicalDown: Bool
-        var missedUp = false
+        var lastActivityAt: CFAbsoluteTime
+        var releasedSince: CFAbsoluteTime? = nil
+        var didExceedMultiClickSlop: Bool = false
     }
     private var mousePresses: [UInt32: MousePress] = [:]
     private var mouseReleaseWatch: Task<Void, Never>?
@@ -1280,13 +1322,19 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private var activeSentKeys: [UInt16: TrackedKeyPress] = [:]
     private var localKeyUpMonitor: Any?
     private var remoteCopyChangeCount: Int?
+    private var remoteCopyIssuedAt: CFAbsoluteTime = 0
 
     func noteRemoteCopyIssued() {
         remoteCopyChangeCount = NSPasteboard.general.changeCount
+        remoteCopyIssuedAt = CFAbsoluteTimeGetCurrent()
     }
 
     func shouldPushClipboardBeforePaste() -> Bool {
-        NSPasteboard.general.changeCount != remoteCopyChangeCount
+        guard let expectedCount = remoteCopyChangeCount else { return true }
+        if NSPasteboard.general.changeCount != expectedCount {
+            return true
+        }
+        return (CFAbsoluteTimeGetCurrent() - remoteCopyIssuedAt) >= 1.5
     }
 
     init(bridge: any ProxyInputSink, renderer: VideoDisplayRenderer, onDebugLog: ((String) -> Void)? = nil) {
@@ -1539,6 +1587,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
                 NSEvent.removeMonitor(monitor)
                 localKeyUpMonitor = nil
             }
+            trailingHoverTask?.cancel()
+            trailingHoverTask = nil
+            pendingTrailingHover = nil
             releaseTrackedMouseButtons()
             releaseAllTrackedKeys()
         }
@@ -1596,10 +1647,13 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         case "open_hand": cursor = .openHand
         case "closed_hand": cursor = .closedHand
         case "crosshair": cursor = .crosshair
+        case "drag_copy": cursor = .dragCopy
+        case "drag_link": cursor = .dragLink
+        case "not_allowed": cursor = .operationNotAllowed
         default: cursor = .arrow
         }
         currentRemoteCursor = cursor
-        if isMouseInside {
+        if isMouseInside || !mousePresses.isEmpty {
             cursor.set()
         }
     }
@@ -1609,14 +1663,37 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         currentRemoteCursor.set()
         let local = convert(event.locationInWindow, from: nil)
         updateDebugHUDDodge(for: local)
+        if isFloatingPopover && remoteWindowID != 0 {
+            let (x, y) = remotePoint(from: event)
+            lastHoverSentAt = CFAbsoluteTimeGetCurrent()
+            bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 0, modifiers: modifierMask(event.modifierFlags))
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         isMouseInside = false
+        multiClickAnchor = nil
+        trailingHoverTask?.cancel()
+        trailingHoverTask = nil
+        pendingTrailingHover = nil
         setHoverBarVisible(false)
         NSCursor.arrow.set()
         if remoteWindowID != 0 {
-            bridge.sendMouse(windowID: remoteWindowID, x: 0, y: 0, type: 4, modifiers: 0)
+            // Do not emit "cursor exited remote app" (`type: 4`) when the pointer merely moved from the parent
+            // proxy window onto one of its own floating popover windows (e.g. WeChat right-click menu).
+            let mouseScreen = NSEvent.mouseLocation
+            let enteredSiblingPopover = NSApp.windows.contains { other in
+                guard other !== self.window,
+                      let proxyWin = other as? RemoteProxyNSWindow,
+                      proxyWin.isVisible,
+                      !proxyWin.ignoresMouseEvents else {
+                    return false
+                }
+                return proxyWin.frame.insetBy(dx: -2, dy: -2).contains(mouseScreen)
+            }
+            if !enteredSiblingPopover {
+                bridge.sendMouse(windowID: remoteWindowID, x: 0, y: 0, type: 4, modifiers: 0)
+            }
         }
     }
 
@@ -1779,18 +1856,105 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let nearTop = !isFloatingPopover && !isHoverBarSuppressed && (bounds.height - local.y) <= 34
         setHoverBarVisible(nearTop)
         updateDebugHUDDodge(for: local)
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastHoverSentAt >= 0.032 else { return }
-        lastHoverSentAt = now
+        guard remoteWindowID != 0 else { return }
         let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 0, modifiers: modifierMask(event.modifierFlags))
+        let now = CFAbsoluteTimeGetCurrent()
+        // Suppress tiny post-click trackpad hover jitter inside the system double-click interval so
+        // remote Qt 6 / WeChat windows (which zero `mousePressButton` on any `MouseMove` > 4px) do not
+        // cancel a double-click between Tap 1 and Tap 2. Moving > 12pt clears the guard immediately.
+        if mousePresses.isEmpty,
+           let anchor = multiClickAnchor,
+           anchor.windowID == remoteWindowID {
+            let guardWindow = max(0.50, min(NSEvent.doubleClickInterval, 1.2))
+            if (now - anchor.lastEventAt) <= guardWindow {
+                if hypot(x - anchor.x, y - anchor.y) <= Self.postClickHoverDeadzonePt {
+                    trailingHoverTask?.cancel()
+                    trailingHoverTask = nil
+                    pendingTrailingHover = nil
+                    return
+                }
+                multiClickAnchor = nil
+            } else {
+                multiClickAnchor = nil
+            }
+        }
+        let mods = modifierMask(event.modifierFlags)
+        let interval: CFAbsoluteTime = isFloatingPopover ? 0.016 : 0.032
+        let elapsed = now - lastHoverSentAt
+        if elapsed >= interval {
+            trailingHoverTask?.cancel()
+            trailingHoverTask = nil
+            pendingTrailingHover = nil
+            lastHoverSentAt = now
+            bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 0, modifiers: mods)
+        } else {
+            // Guarantee the final resting hover coordinate inside compact context menus (`@他`, `@` picker)
+            // is never dropped when the cursor stops inside a throttle window.
+            pendingTrailingHover = (x, y, mods)
+            if trailingHoverTask == nil {
+                let waitMs = max(4, Int(((interval - elapsed) * 1000.0).rounded(.up)))
+                trailingHoverTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(waitMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.trailingHoverTask = nil
+                    guard self.isMouseInside, self.remoteWindowID != 0,
+                          let latest = self.pendingTrailingHover else { return }
+                    self.pendingTrailingHover = nil
+                    let emitAt = CFAbsoluteTimeGetCurrent()
+                    if self.mousePresses.isEmpty,
+                       let anchor = self.multiClickAnchor,
+                       anchor.windowID == self.remoteWindowID,
+                       (emitAt - anchor.lastEventAt) <= max(0.50, min(NSEvent.doubleClickInterval, 1.2)),
+                       hypot(latest.x - anchor.x, latest.y - anchor.y) <= Self.postClickHoverDeadzonePt {
+                        return
+                    }
+                    self.lastHoverSentAt = emitAt
+                    self.bridge.sendMouse(
+                        windowID: self.remoteWindowID,
+                        x: latest.x,
+                        y: latest.y,
+                        type: 0,
+                        modifiers: latest.modifiers
+                    )
+                }
+            }
+        }
     }
 
     private func forwardMouseDown(_ event: NSEvent, button: UInt32) {
         guard remoteWindowID != 0 else { return }
+        trailingHoverTask?.cancel()
+        trailingHoverTask = nil
+        pendingTrailingHover = nil
+        lastHoverSentAt = 0
         if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         if mousePresses[button] != nil { finishMousePress(button) }
-        let (x, y) = remotePoint(from: event)
+        let (rawX, rawY) = remotePoint(from: event)
+        let clicks = UInt32(event.clickCount)
+        let now = CFAbsoluteTimeGetCurrent()
+        let doubleClickWindow = max(0.55, min(NSEvent.doubleClickInterval, 1.5) + 0.12)
+        let x: Float
+        let y: Float
+        if clicks >= 2,
+           let anchor = multiClickAnchor,
+           anchor.windowID == remoteWindowID,
+           anchor.button == button,
+           (now - anchor.lastEventAt) <= doubleClickWindow,
+           hypot(rawX - anchor.x, rawY - anchor.y) <= Self.multiClickCoalesceRadiusPt {
+            x = anchor.x
+            y = anchor.y
+            multiClickAnchor?.lastEventAt = now
+        } else {
+            x = rawX
+            y = rawY
+            multiClickAnchor = MultiClickAnchor(
+                windowID: remoteWindowID,
+                button: button,
+                x: rawX,
+                y: rawY,
+                lastEventAt: now
+            )
+        }
         if button == 0 {
             lastClickWindowPoint = event.locationInWindow
             didStartLocalDragOut = false
@@ -1799,34 +1963,47 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             lastDragEvent = event
             onDebugLog?(L10n.f("log.proxy_sent_click", x, y, remoteWindowID))
         }
-        let clicks = UInt32(event.clickCount)
-        mousePresses[button] = MousePress(windowID: remoteWindowID, x: x, y: y, clicks: clicks,
-                                         sawPhysicalDown: NSEvent.pressedMouseButtons & (1 << button) != 0)
+        mousePresses[button] = MousePress(
+            windowID: remoteWindowID,
+            rawStartX: rawX,
+            rawStartY: rawY,
+            x: x,
+            y: y,
+            clicks: clicks,
+            sawPhysicalDown: NSEvent.pressedMouseButtons & (1 << button) != 0,
+            lastActivityAt: now,
+            releasedSince: nil
+        )
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: button,
                          clickCount: clicks, modifiers: modifierMask(event.modifierFlags))
         startMouseReleaseWatch()
     }
 
-    // A system gesture or another window can consume the entire up. A long press has
-    // no time limit. Require a real down and two released samples, so synthetic clicks
-    // that never set the global button state still use their own up event.
+    // A system gesture or another window can consume the entire up without resigning key.
+    // A long press has no time limit while the button stays down, and macOS Three-Finger Drag
+    // (`TrackpadThreeFingerDrag = 1`) clears `NSEvent.pressedMouseButtons` for up to ~0.8s during
+    // finger lift-and-reposition clutches before macOS itself emits `.leftMouseUp` or resumes `.leftMouseDragged`.
     private func startMouseReleaseWatch() {
         guard mouseReleaseWatch == nil else { return }
         mouseReleaseWatch = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(24))
+                try? await Task.sleep(for: .milliseconds(80))
                 guard !Task.isCancelled, let self else { return }
                 let buttons = NSEvent.pressedMouseButtons
+                let now = CFAbsoluteTimeGetCurrent()
                 for (button, var press) in self.mousePresses {
                     if buttons & (1 << button) != 0 {
                         press.sawPhysicalDown = true
-                        press.missedUp = false
+                        press.lastActivityAt = now
+                        press.releasedSince = nil
                     } else if press.sawPhysicalDown {
-                        if press.missedUp {
+                        let since = press.releasedSince ?? now
+                        press.releasedSince = since
+                        if (now - since) >= Self.stuckMouseReleaseGraceSeconds &&
+                           (now - press.lastActivityAt) >= Self.stuckMouseReleaseGraceSeconds {
                             self.finishMousePress(button)
                             continue
                         }
-                        press.missedUp = true
                     }
                     self.mousePresses[button] = press
                 }
@@ -1862,42 +2039,100 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
                 DragOutTransferCoordinator.shared.abandonUnclaimedDragOut(blobID: item.blobID)
             }
         }
-        let (x, y) = event.map { remotePoint(from: $0) } ?? (press.x, press.y)
+        let (rawX, rawY) = event.map { remotePoint(from: $0) } ?? (press.x, press.y)
+        let upClicks = event.map { UInt32($0.clickCount) } ?? press.clicks
+        let x: Float
+        let y: Float
+        if !press.didExceedMultiClickSlop,
+           hypot(rawX - press.rawStartX, rawY - press.rawStartY) <= 4.0,
+           let anchor = multiClickAnchor,
+           anchor.windowID == press.windowID,
+           anchor.button == button {
+            x = anchor.x
+            y = anchor.y
+            multiClickAnchor?.lastEventAt = CFAbsoluteTimeGetCurrent()
+        } else {
+            x = rawX
+            y = rawY
+        }
         bridge.sendMouse(windowID: press.windowID, x: x, y: y, type: 2, button: button,
-                         clickCount: event.map { UInt32($0.clickCount) } ?? press.clicks,
+                         clickCount: upClicks,
                          modifiers: event.map { modifierMask($0.modifierFlags) } ?? 0)
     }
 
     func releaseTrackedMouseButtons() {
+        multiClickAnchor = nil
         for button in Array(mousePresses.keys) { finishMousePress(button) }
     }
 
     private func forwardMouseDrag(_ event: NSEvent, button: UInt32) {
         guard var press = mousePresses[button] else { return }
-        (press.x, press.y) = remotePoint(from: event)
+        let (rx, ry) = remotePoint(from: event)
+        let now = CFAbsoluteTimeGetCurrent()
+        if !press.didExceedMultiClickSlop {
+            if hypot(rx - press.rawStartX, ry - press.rawStartY) <= 4.0 {
+                if press.clicks >= 2 {
+                    press.lastActivityAt = now
+                    press.releasedSince = nil
+                    mousePresses[button] = press
+                    return
+                }
+            } else {
+                press.didExceedMultiClickSlop = true
+                multiClickAnchor = nil
+            }
+        }
+        (press.x, press.y) = (rx, ry)
+        press.lastActivityAt = now
+        press.releasedSince = nil
         mousePresses[button] = press
         bridge.sendMouse(windowID: press.windowID, x: press.x, y: press.y, type: 3, button: button,
+                         clickCount: press.clicks,
                          modifiers: modifierMask(event.modifierFlags))
+    }
+
+    /// Returns `true` only when the dragged pointer actually exits this proxy window (or hits a physical
+    /// display boundary where a screen-flush window edge prevents the cursor from moving past `bounds`),
+    /// so in-window drags near WeChat's left conversation rail are never hijacked into local drag-out.
+    func shouldHandOffToLocalDragOut(at local: NSPoint) -> Bool {
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        if !bounds.contains(local) {
+            return true
+        }
+        guard let win = window, let screenFrame = (win.screen ?? NSScreen.main)?.frame else {
+            return false
+        }
+        let winFrame = win.frame
+        if winFrame.minX <= screenFrame.minX + 1.0 && local.x <= 1.0 { return true }
+        if winFrame.maxX >= screenFrame.maxX - 1.0 && local.x >= bounds.width - 1.0 { return true }
+        if winFrame.minY <= screenFrame.minY + 1.0 && local.y <= 1.0 { return true }
+        if winFrame.maxY >= screenFrame.maxY - 1.0 && local.y >= bounds.height - 1.0 { return true }
+        return false
     }
 
     override func mouseDown(with event: NSEvent) { forwardMouseDown(event, button: 0) }
     override func mouseUp(with event: NSEvent) { finishMouseUp(event) }
 
     override func mouseDragged(with event: NSEvent) {
-        guard mousePresses[0] != nil, !didStartLocalDragOut else { return }
+        guard !didStartLocalDragOut else { return }
+        if mousePresses[0] == nil {
+            guard remoteWindowID != 0 else { return }
+            forwardMouseDown(event, button: 0)
+        }
         lastDragEvent = event
+        currentRemoteCursor.set()
         let local = convert(event.locationInWindow, from: nil)
         updateDebugHUDDodge(for: local)
-        // As soon as Host notifies drag-out metadata (or finishes streaming) and cursor reaches the window edge,
+        // As soon as Host notifies drag-out metadata (or finishes streaming) and cursor exits the window edge,
         // hand off immediately to a native local macOS NSDraggingSession onto Client Desktop / Finder!
-        if !pendingDragOutItems.isEmpty && !bounds.insetBy(dx: 2, dy: 2).contains(local) {
+        if !pendingDragOutItems.isEmpty && shouldHandOffToLocalDragOut(at: local) {
             beginNativeLocalDragOut(with: pendingDragOutItems, event: event)
             return
         }
         forwardMouseDrag(event, button: 0)
     }
 
-    /// Receives drag-out file descriptor(s) from Host as soon as the user begins dragging inside the remote window.
+    /// Receives drag-out file descriptor(s) from Host as soon as the user drags near/across the remote window edge.
     /// Returns `true` if this view accepted the drag-out (either queued while still inside window or started immediately).
     func deliverDragOutItems(_ descriptors: [DragOutItemDescriptor]) -> Bool {
         guard !descriptors.isEmpty, mousePresses[0] != nil, !didStartLocalDragOut else {
@@ -1908,7 +2143,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         if let ev = lastDragEvent {
             let local = convert(ev.locationInWindow, from: nil)
-            if !bounds.insetBy(dx: 2, dy: 2).contains(local) {
+            if shouldHandOffToLocalDragOut(at: local) {
                 beginNativeLocalDragOut(with: pendingDragOutItems, event: ev)
             }
         }

@@ -23,7 +23,7 @@ use openuu_core::transport::{
 };
 use openuu_core::wan::{
     bind_iroh_endpoint, bind_iroh_endpoint_with_role, coord_register_heartbeat, coord_resolve_code,
-    parse_custom_relay_urls, OpenUUTicket, PinRateLimiter, TICKET_PREFIX,
+    effective_wan_relay_urls, OpenUUTicket, PinRateLimiter, TICKET_PREFIX,
 };
 
 const MOCK_FRAMES_BIN: &[u8] = include_bytes!("../assets/mock_frames.bin");
@@ -657,7 +657,7 @@ async fn async_main(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
             let my_ticket = OpenUUTicket::from_endpoint(&iroh_ep, &identity, 0);
             println!("Client Direct Addrs: {:?}", my_ticket.direct_addrs);
 
-            let extra_relays = parse_custom_relay_urls(&identity.wan_config.relay_url);
+            let extra_relays = effective_wan_relay_urls(&identity.wan_config);
             let mut ticket = if target.starts_with(TICKET_PREFIX) {
                 OpenUUTicket::decode(target)?
             } else if normalize_device_code(target).len() == 9 {
@@ -755,7 +755,7 @@ async fn async_main(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
             {
                 let iroh_ep = bind_iroh_endpoint(&identity, false).await?;
                 let _ = tokio::time::timeout(Duration::from_millis(2500), iroh_ep.online()).await;
-                let extra_relays = parse_custom_relay_urls(&identity.wan_config.relay_url);
+                let extra_relays = effective_wan_relay_urls(&identity.wan_config);
                 let force_relay = args.iter().any(|a| a == "--force-relay");
                 let mut ticket = if target.starts_with(TICKET_PREFIX) {
                     OpenUUTicket::decode(target)?

@@ -106,6 +106,21 @@ internal static unsafe class OpenUUNativeMethods
     internal static extern int openuu_set_wan_config_json(IntPtr rt, byte* wanJsonUtf8);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_fetch_backup_relays(
+        IntPtr rt,
+        StatusCallback? onResult,
+        IntPtr userCtx
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_check_backup_relays_daily(
+        IntPtr rt,
+        [MarshalAs(UnmanagedType.I1)] bool forceNow,
+        StatusCallback? onResult,
+        IntPtr userCtx
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int openuu_remove_trusted_peer(IntPtr rt, byte* deviceIdUtf8);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]

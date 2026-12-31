@@ -114,6 +114,10 @@ public partial class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() => ShowSoftwareUpdateDialog());
         };
+        _state.OnBackupRelaysUpdateDetected = res =>
+        {
+            Dispatcher.BeginInvoke(() => ShowBackupRelaysUpdateDialog(res));
+        };
         _state.Updater.OnRequestShutdownForUpdate = () =>
         {
             Dispatcher.BeginInvoke(() =>
@@ -158,6 +162,7 @@ public partial class MainWindow : Window
         {
             _state.StartDiscovery();
             _state.Updater.StartScheduledChecks();
+            _state.StartScheduledBackupRelayChecks();
             _state.CommunityFeed.StartScheduledRefresh();
             SyncAllFromState();
             RefreshLogsBox();
@@ -556,6 +561,7 @@ public partial class MainWindow : Window
             {
                 if (WanCoordBox.Text != _state.WanCoordUrl) WanCoordBox.Text = _state.WanCoordUrl;
                 if (WanRelayBox.Text != _state.WanRelayUrl) WanRelayBox.Text = _state.WanRelayUrl;
+                SyncWanBackupRelaysPanel(_state.WanBackupRelays, _state.WanBackupRelayTokens);
                 if (WanTokenBox.Text != _state.WanRelayAuthToken) WanTokenBox.Text = _state.WanRelayAuthToken;
                 WanFallbackCheck.IsChecked = _state.WanEnablePublicFallback;
                 WanInsecureCheck.IsChecked = _state.WanAllowInsecureTls;
@@ -563,6 +569,10 @@ public partial class MainWindow : Window
                 WanCrossSubnetCheck.IsChecked = _state.WanAllowCrossSubnetLan;
                 WanLanOnlyCheck.IsChecked = _state.WanLanOnly;
             }
+            FetchBackupRelaysBtn.IsEnabled = !_state.IsFetchingBackupRelays;
+            FetchBackupRelaysBtn.Content = _state.IsFetchingBackupRelays
+                ? L10n.T("net.fetching_backup_relays")
+                : L10n.T("net.fetch_backup_relays");
         }
         finally
         {
@@ -2402,12 +2412,137 @@ public partial class MainWindow : Window
         SyncAllFromState();
     }
 
+    private (List<string> Urls, Dictionary<string, string> Tokens) CollectBackupRelayInputs()
+    {
+        var urls = new List<string>();
+        var tokens = new Dictionary<string, string>();
+        foreach (var row in WanBackupRelaysPanel.Children.OfType<System.Windows.Controls.Grid>())
+        {
+            var boxes = row.Children.OfType<System.Windows.Controls.TextBox>().ToList();
+            if (boxes.Count == 0) continue;
+            string u = boxes[0].Text.Trim();
+            if (u.Length == 0) continue;
+            if (!urls.Contains(u)) urls.Add(u);
+            string tok = boxes.Count > 1 ? boxes[1].Text.Trim() : "";
+            if (tok.Length > 0) tokens[u] = tok;
+        }
+        return (urls, tokens);
+    }
+
+    private void SyncWanBackupRelaysPanel(IReadOnlyList<string> items, IReadOnlyDictionary<string, string> tokens)
+    {
+        var current = WanBackupRelaysPanel.Children
+            .OfType<System.Windows.Controls.Grid>()
+            .Select(g =>
+            {
+                var boxes = g.Children.OfType<System.Windows.Controls.TextBox>().ToList();
+                return (boxes.ElementAtOrDefault(0)?.Text ?? "", boxes.ElementAtOrDefault(1)?.Text ?? "");
+            })
+            .ToList();
+        var expected = items
+            .Select(u => (u, tokens.TryGetValue(u, out var t) ? t : ""))
+            .ToList();
+        if (current.SequenceEqual(expected)) return;
+
+        WanBackupRelaysPanel.Children.Clear();
+        foreach (var (u, tok) in expected)
+            AppendBackupRelayRow(u, tok);
+    }
+
+    private void AppendBackupRelayRow(string initialUrl, string initialToken)
+    {
+        var row = new System.Windows.Controls.Grid { Margin = new Thickness(0, 0, 0, 6) };
+        row.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(256) });
+        row.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(34) });
+
+        var urlBox = new System.Windows.Controls.TextBox
+        {
+            Text = initialUrl,
+            Margin = new Thickness(0, 0, 6, 0),
+            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+            Style = (Style)FindResource("RoundedTextBoxStyle")
+        };
+        UiAssist.SetPlaceholder(urlBox, L10n.T("net.backup_relay_ph"));
+        urlBox.TextChanged += WanFormField_Changed;
+        System.Windows.Controls.Grid.SetColumn(urlBox, 0);
+
+        var tokBox = new System.Windows.Controls.TextBox
+        {
+            Text = initialToken,
+            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+            Style = (Style)FindResource("RoundedTextBoxStyle")
+        };
+        UiAssist.SetPlaceholder(tokBox, L10n.T("net.inline_token_ph"));
+        tokBox.TextChanged += WanFormField_Changed;
+        System.Windows.Controls.Grid.SetColumn(tokBox, 1);
+
+        var delBtn = new System.Windows.Controls.Button
+        {
+            Content = "−",
+            Style = (Style)FindResource("SecondaryButtonStyle"),
+            Padding = new Thickness(8, 2, 8, 2),
+            Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        delBtn.Click += (_, _) =>
+        {
+            WanBackupRelaysPanel.Children.Remove(row);
+            _wanFormDirty = true;
+        };
+        System.Windows.Controls.Grid.SetColumn(delBtn, 2);
+
+        row.Children.Add(urlBox);
+        row.Children.Add(tokBox);
+        row.Children.Add(delBtn);
+        WanBackupRelaysPanel.Children.Add(row);
+    }
+
+    private void AddBackupRelayBtn_Click(object sender, RoutedEventArgs e)
+    {
+        AppendBackupRelayRow("", "");
+        _wanFormDirty = true;
+    }
+
+    private async void FetchBackupRelaysBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var (backups, tokens) = CollectBackupRelayInputs();
+        var draft = new WanConfigModel
+        {
+            CoordUrl = WanCoordBox.Text.Trim(),
+            RelayUrl = WanRelayBox.Text.Trim(),
+            BackupRelays = backups,
+            BackupRelayTokens = tokens,
+            ManagedBackupRelays = _state.WanManagedBackupRelays.ToList(),
+            BackupRelaysClaimed = _state.WanBackupRelaysClaimed || backups.Count > 0,
+            BackupRelaysMuteAutoCheck = false,
+            BackupRelaysLastCheckMs = _state.WanBackupRelaysLastCheckMs,
+            RelayAuthToken = WanTokenBox.Text.Trim(),
+            EnablePublicFallback = WanFallbackCheck.IsChecked == true,
+            AllowInsecureTls = WanInsecureCheck.IsChecked == true,
+            AllowDirectInterface = WanDirectInterfaceCheck.IsChecked == true,
+            AllowCrossSubnetLan = WanCrossSubnetCheck.IsChecked == true,
+            LanOnly = WanLanOnlyCheck.IsChecked == true
+        };
+        var res = await _state.FetchLatestBackupRelaysAsync(draft);
+        if (res.Ok)
+            _wanFormDirty = false;
+        SyncAllFromState();
+    }
+
     private void SaveWanBtn_Click(object sender, RoutedEventArgs e)
     {
+        var (backups, tokens) = CollectBackupRelayInputs();
         _wanFormDirty = !_state.SaveWanSettings(new WanConfigModel
         {
             CoordUrl = WanCoordBox.Text.Trim(),
             RelayUrl = WanRelayBox.Text.Trim(),
+            BackupRelays = backups,
+            BackupRelayTokens = tokens,
+            ManagedBackupRelays = _state.WanManagedBackupRelays.ToList(),
+            BackupRelaysClaimed = _state.WanBackupRelaysClaimed || backups.Count > 0,
+            BackupRelaysMuteAutoCheck = _state.WanBackupRelaysMuteAutoCheck,
+            BackupRelaysLastCheckMs = _state.WanBackupRelaysLastCheckMs,
             RelayAuthToken = WanTokenBox.Text.Trim(),
             EnablePublicFallback = WanFallbackCheck.IsChecked == true,
             AllowInsecureTls = WanInsecureCheck.IsChecked == true,
@@ -2448,6 +2583,328 @@ public partial class MainWindow : Window
         {
             _state.SelectedLogLevel = (OpenUULogLevel)LogLevelCombo.SelectedIndex;
             RefreshLogsBox();
+        }
+    }
+
+    private bool _showingBackupRelayDlg;
+
+    private void ShowBackupRelaysUpdateDialog(BackupRelaysDailyCheckResultModel res)
+    {
+        if (_showingBackupRelayDlg) return;
+        _showingBackupRelayDlg = true;
+        try
+        {
+            static string Canon(string u) => u.Trim().TrimEnd('/').ToLowerInvariant();
+            static string LookupTok(string u, Dictionary<string, string> map)
+            {
+                if (map.TryGetValue(u, out var exact) && !string.IsNullOrWhiteSpace(exact)) return exact.Trim();
+                string ck = Canon(u);
+                return map.FirstOrDefault(kv => Canon(kv.Key) == ck).Value?.Trim() ?? "";
+            }
+            static string ShortTok(string tok) =>
+                string.IsNullOrEmpty(tok)
+                    ? L10n.T("net.backup_tok_none")
+                    : (tok.Length <= 12 ? $"Token: {tok}" : $"Token: {tok[..8]}••••{tok[^4..]}");
+
+            var dlg = new Window
+            {
+                Title = L10n.T("net.backup_dlg_title"),
+                Width = 680,
+                SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+                Owner = IsVisible ? this : null,
+                WindowStyle = WindowStyle.None,
+                ResizeMode = ResizeMode.NoResize,
+                ShowInTaskbar = false,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+                Background = (SolidColorBrush)FindResource("CardBg")
+            };
+            System.Windows.Shell.WindowChrome.SetWindowChrome(dlg, new System.Windows.Shell.WindowChrome
+            {
+                CaptionHeight = 0,
+                ResizeBorderThickness = new Thickness(0),
+                GlassFrameThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                UseAeroCaptionButtons = false
+            });
+            dlg.SourceInitialized += (_, _) =>
+            {
+                IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(dlg).Handle;
+                int roundPref = Win32Interop.DWMWCP_ROUND;
+                Win32Interop.DwmSetWindowAttribute(hwnd, Win32Interop.DWMWA_WINDOW_CORNER_PREFERENCE, ref roundPref, sizeof(int));
+            };
+
+            int choice = 1; // 0 = apply, 1 = cancel, 2 = mute
+            var outer = new System.Windows.Controls.Border
+            {
+                BorderBrush = (SolidColorBrush)FindResource("BorderSubtle"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Background = (SolidColorBrush)FindResource("CardBg")
+            };
+            var root = new System.Windows.Controls.StackPanel();
+
+            var topHeader = new System.Windows.Controls.Border
+            {
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 250, 252)),
+                CornerRadius = new CornerRadius(12, 12, 0, 0),
+                Padding = new Thickness(20, 14, 20, 14)
+            };
+            topHeader.MouseLeftButtonDown += (_, e) =>
+            {
+                if (e.ButtonState == System.Windows.Input.MouseButtonState.Pressed)
+                {
+                    try { dlg.DragMove(); } catch { }
+                }
+            };
+            var headerRow = new System.Windows.Controls.StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            if (IconCompositor.BrandSquircleIcon != null)
+            {
+                headerRow.Children.Add(new System.Windows.Controls.Image
+                {
+                    Source = IconCompositor.BrandSquircleIcon,
+                    Width = 38,
+                    Height = 38,
+                    Margin = new Thickness(0, 0, 12, 0)
+                });
+            }
+            var titleStack = new System.Windows.Controls.StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            titleStack.Children.Add(new System.Windows.Controls.TextBlock
+            {
+                Text = L10n.T("net.backup_dlg_title"),
+                FontSize = 15.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = (SolidColorBrush)FindResource("TextPrimary")
+            });
+            titleStack.Children.Add(new System.Windows.Controls.TextBlock
+            {
+                Text = L10n.T("net.backup_dlg_sub"),
+                FontSize = 11.5,
+                Foreground = (SolidColorBrush)FindResource("TextSecondary"),
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            headerRow.Children.Add(titleStack);
+            topHeader.Child = headerRow;
+            root.Children.Add(topHeader);
+
+            System.Windows.Controls.StackPanel BuildColumn(
+                string title,
+                List<string> urls,
+                Dictionary<string, string> toks,
+                List<string> otherUrls,
+                Dictionary<string, string> otherToks,
+                bool isRight)
+            {
+                var col = new System.Windows.Controls.StackPanel();
+                col.Children.Add(new System.Windows.Controls.TextBlock
+                {
+                    Text = title,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = (SolidColorBrush)FindResource("TextSecondary"),
+                    Margin = new Thickness(0, 0, 0, 6)
+                });
+                var listStack = new System.Windows.Controls.StackPanel();
+                if (urls.Count == 0)
+                {
+                    listStack.Children.Add(new System.Windows.Controls.TextBlock
+                    {
+                        Text = L10n.T("net.backup_empty"),
+                        FontSize = 12,
+                        Foreground = (SolidColorBrush)FindResource("TextSecondary"),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(0, 56, 0, 56)
+                    });
+                }
+                else
+                {
+                    foreach (var u in urls)
+                    {
+                        string ck = Canon(u);
+                        bool inOther = otherUrls.Any(o => Canon(o) == ck);
+                        string myTok = LookupTok(u, toks);
+                        string peerTok = LookupTok(u, otherToks);
+                        string tagLabel;
+                        System.Windows.Media.Color tagRgb;
+                        if (!inOther)
+                        {
+                            tagLabel = isRight ? L10n.T("net.backup_tag_added") : L10n.T("net.backup_tag_removed");
+                            tagRgb = isRight ? System.Windows.Media.Color.FromRgb(22, 163, 74) : System.Windows.Media.Color.FromRgb(220, 38, 38);
+                        }
+                        else if (myTok != peerTok)
+                        {
+                            tagLabel = isRight ? L10n.T("net.backup_tag_tok_new") : L10n.T("net.backup_tag_tok_old");
+                            tagRgb = isRight ? System.Windows.Media.Color.FromRgb(37, 99, 235) : System.Windows.Media.Color.FromRgb(217, 119, 6);
+                        }
+                        else
+                        {
+                            tagLabel = L10n.T("net.backup_tag_kept");
+                            tagRgb = System.Windows.Media.Color.FromRgb(113, 113, 122);
+                        }
+                        var itemBorder = new System.Windows.Controls.Border
+                        {
+                            CornerRadius = new CornerRadius(8),
+                            Padding = new Thickness(10, 8, 10, 8),
+                            Margin = new Thickness(0, 0, 0, 6),
+                            Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(16, tagRgb.R, tagRgb.G, tagRgb.B)),
+                            BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(64, tagRgb.R, tagRgb.G, tagRgb.B)),
+                            BorderThickness = new Thickness(1)
+                        };
+                        var itemGrid = new System.Windows.Controls.Grid();
+                        itemGrid.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = GridLength.Auto });
+                        itemGrid.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = GridLength.Auto });
+                        itemGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        itemGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = GridLength.Auto });
+
+                        var urlTxt = new System.Windows.Controls.TextBlock
+                        {
+                            Text = u,
+                            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                            FontSize = 12,
+                            FontWeight = FontWeights.Medium,
+                            Foreground = (SolidColorBrush)FindResource("TextPrimary"),
+                            TextTrimming = TextTrimming.CharacterEllipsis
+                        };
+                        var pill = new System.Windows.Controls.Border
+                        {
+                            CornerRadius = new CornerRadius(9),
+                            Padding = new Thickness(7, 1, 7, 1),
+                            Margin = new Thickness(6, 0, 0, 0),
+                            Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(34, tagRgb.R, tagRgb.G, tagRgb.B)),
+                            Child = new System.Windows.Controls.TextBlock
+                            {
+                                Text = tagLabel,
+                                FontSize = 10,
+                                FontWeight = FontWeights.SemiBold,
+                                Foreground = new SolidColorBrush(tagRgb)
+                            }
+                        };
+                        System.Windows.Controls.Grid.SetColumn(pill, 1);
+
+                        var tokTxt = new System.Windows.Controls.TextBlock
+                        {
+                            Text = ShortTok(myTok),
+                            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                            FontSize = 10.5,
+                            Foreground = (SolidColorBrush)FindResource("TextSecondary"),
+                            Margin = new Thickness(0, 3, 0, 0)
+                        };
+                        System.Windows.Controls.Grid.SetRow(tokTxt, 1);
+                        System.Windows.Controls.Grid.SetColumnSpan(tokTxt, 2);
+
+                        itemGrid.Children.Add(urlTxt);
+                        itemGrid.Children.Add(pill);
+                        itemGrid.Children.Add(tokTxt);
+                        itemBorder.Child = itemGrid;
+                        listStack.Children.Add(itemBorder);
+                    }
+                }
+                var sc = new System.Windows.Controls.ScrollViewer
+                {
+                    VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto,
+                    MinHeight = 180,
+                    MaxHeight = 250,
+                    Content = listStack
+                };
+                col.Children.Add(new System.Windows.Controls.Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(10, 10, 10, 4),
+                    BorderBrush = (SolidColorBrush)FindResource("BorderSubtle"),
+                    BorderThickness = new Thickness(1),
+                    Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(250, 250, 252)),
+                    Child = sc
+                });
+                return col;
+            }
+
+            var compareGrid = new System.Windows.Controls.Grid { Margin = new Thickness(20, 14, 20, 14) };
+            compareGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            compareGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = GridLength.Auto });
+            compareGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var leftPanel = BuildColumn(
+                L10n.F("net.backup_col_current", res.CurrentRelays.Count),
+                res.CurrentRelays, res.CurrentTokens, res.ProposedRelays, res.ProposedTokens, isRight: false);
+            var arrow = new System.Windows.Controls.TextBlock
+            {
+                Text = "→",
+                FontSize = 16,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (SolidColorBrush)FindResource("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 18, 10, 0)
+            };
+            System.Windows.Controls.Grid.SetColumn(arrow, 1);
+            var rightPanel = BuildColumn(
+                L10n.F("net.backup_col_proposed", res.ProposedRelays.Count),
+                res.ProposedRelays, res.ProposedTokens, res.CurrentRelays, res.CurrentTokens, isRight: true);
+            System.Windows.Controls.Grid.SetColumn(rightPanel, 2);
+
+            compareGrid.Children.Add(leftPanel);
+            compareGrid.Children.Add(arrow);
+            compareGrid.Children.Add(rightPanel);
+            root.Children.Add(compareGrid);
+
+            var footer = new System.Windows.Controls.Grid { Margin = new Thickness(20, 0, 20, 18) };
+            footer.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = GridLength.Auto });
+            footer.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footer.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = GridLength.Auto });
+
+            var muteBtn = new System.Windows.Controls.Button
+            {
+                Content = L10n.T("net.backup_dlg_mute"),
+                Style = (Style)FindResource("SecondaryButtonStyle"),
+                Padding = new Thickness(12, 6, 12, 6)
+            };
+            muteBtn.Click += (_, _) => { choice = 2; dlg.Close(); };
+
+            var rightBtns = new System.Windows.Controls.StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            var cancelBtn = new System.Windows.Controls.Button
+            {
+                Content = L10n.T("net.backup_dlg_cancel"),
+                Style = (Style)FindResource("SecondaryButtonStyle"),
+                Padding = new Thickness(14, 6, 14, 6),
+                Margin = new Thickness(0, 0, 10, 0),
+                IsCancel = true
+            };
+            cancelBtn.Click += (_, _) => { choice = 1; dlg.Close(); };
+
+            var applyBtn = new System.Windows.Controls.Button
+            {
+                Content = L10n.T("net.backup_dlg_apply"),
+                Style = (Style)FindResource("PrimaryButtonStyle"),
+                Padding = new Thickness(16, 6, 16, 6),
+                IsDefault = true
+            };
+            applyBtn.Click += (_, _) => { choice = 0; dlg.Close(); };
+            rightBtns.Children.Add(cancelBtn);
+            rightBtns.Children.Add(applyBtn);
+            System.Windows.Controls.Grid.SetColumn(rightBtns, 2);
+
+            footer.Children.Add(muteBtn);
+            footer.Children.Add(rightBtns);
+            root.Children.Add(footer);
+
+            outer.Child = root;
+            dlg.Content = outer;
+            dlg.ShowDialog();
+
+            if (choice == 0)
+            {
+                _state.ApplyProposedBackupRelays(res);
+                _wanFormDirty = false;
+                SyncAllFromState();
+            }
+            else if (choice == 2)
+            {
+                _state.MuteBackupRelaysAutoCheck();
+            }
+        }
+        finally
+        {
+            _showingBackupRelayDlg = false;
         }
     }
 

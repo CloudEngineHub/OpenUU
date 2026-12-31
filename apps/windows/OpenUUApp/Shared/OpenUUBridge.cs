@@ -216,6 +216,84 @@ public sealed unsafe class OpenUUBridge : IDisposable
         }
     }
 
+    private static readonly OpenUUNativeMethods.StatusCallback StaticBackupRelaysCb = OnBackupRelaysCallback;
+
+    private static void OnBackupRelaysCallback(IntPtr userCtx, IntPtr jsonUtf8)
+    {
+        if (userCtx == IntPtr.Zero) return;
+        var handle = GCHandle.FromIntPtr(userCtx);
+        try
+        {
+            if (handle.Target is TaskCompletionSource<BackupRelaysFetchResultModel> tcs)
+            {
+                string raw = jsonUtf8 == IntPtr.Zero ? "" : (Marshal.PtrToStringUTF8(jsonUtf8) ?? "");
+                BackupRelaysFetchResultModel? parsed = null;
+                try { parsed = JsonSerializer.Deserialize<BackupRelaysFetchResultModel>(raw, WireJsonOptions); }
+                catch { }
+                tcs.TrySetResult(parsed ?? new BackupRelaysFetchResultModel { Ok = false, Error = raw });
+            }
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    public Task<BackupRelaysFetchResultModel> FetchBackupRelaysAsync()
+    {
+        if (_disposed || _runtime == IntPtr.Zero)
+            return Task.FromResult(new BackupRelaysFetchResultModel { Ok = false, Error = "Runtime not initialized" });
+
+        var tcs = new TaskCompletionSource<BackupRelaysFetchResultModel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handle = GCHandle.Alloc(tcs);
+        int rc = OpenUUNativeMethods.openuu_fetch_backup_relays(_runtime, StaticBackupRelaysCb, GCHandle.ToIntPtr(handle));
+        if (rc != 0)
+        {
+            handle.Free();
+            tcs.TrySetResult(new BackupRelaysFetchResultModel { Ok = false, Error = $"FFI call failed ({rc})" });
+        }
+        return tcs.Task;
+    }
+
+    private static readonly OpenUUNativeMethods.StatusCallback StaticBackupDailyCb = OnBackupDailyCallback;
+
+    private static void OnBackupDailyCallback(IntPtr userCtx, IntPtr jsonUtf8)
+    {
+        if (userCtx == IntPtr.Zero) return;
+        var handle = GCHandle.FromIntPtr(userCtx);
+        try
+        {
+            if (handle.Target is TaskCompletionSource<BackupRelaysDailyCheckResultModel> tcs)
+            {
+                string raw = jsonUtf8 == IntPtr.Zero ? "" : (Marshal.PtrToStringUTF8(jsonUtf8) ?? "");
+                BackupRelaysDailyCheckResultModel? parsed = null;
+                try { parsed = JsonSerializer.Deserialize<BackupRelaysDailyCheckResultModel>(raw, WireJsonOptions); }
+                catch { }
+                tcs.TrySetResult(parsed ?? new BackupRelaysDailyCheckResultModel());
+            }
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    public Task<BackupRelaysDailyCheckResultModel> CheckBackupRelaysDailyAsync(bool forceNow = false)
+    {
+        if (_disposed || _runtime == IntPtr.Zero)
+            return Task.FromResult(new BackupRelaysDailyCheckResultModel());
+
+        var tcs = new TaskCompletionSource<BackupRelaysDailyCheckResultModel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handle = GCHandle.Alloc(tcs);
+        int rc = OpenUUNativeMethods.openuu_check_backup_relays_daily(_runtime, forceNow, StaticBackupDailyCb, GCHandle.ToIntPtr(handle));
+        if (rc != 0)
+        {
+            handle.Free();
+            tcs.TrySetResult(new BackupRelaysDailyCheckResultModel());
+        }
+        return tcs.Task;
+    }
+
     public bool RemoveTrustedPeer(string deviceId)
     {
         if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(deviceId)) return false;

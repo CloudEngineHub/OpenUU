@@ -1217,9 +1217,18 @@ impl PeerSession {
         header.extend_from_slice(&file_size.to_be_bytes());
         stream.write_all(&header).await?;
 
+        const RELAY_BLOB_PACE_BPS: u64 = 384 * 1024; // ~3 Mbps cap when sharing relay with active video
+        const WAN_DIRECT_BLOB_PACE_BPS: u64 = 3 * 1024 * 1024; // 24 Mbps cap alongside active WAN P2P video
         let mut buf = vec![0u8; 64 * 1024];
         let mut remaining = file_size;
+        let mut sent: u64 = 0;
+        let mut pace_window_start = Instant::now();
+        let mut pace_window_bytes: u64 = 0;
         while remaining > 0 {
+            if is_blob_cancelled(&blob_id) {
+                let _ = stream.finish();
+                return Ok(());
+            }
             let to_read = (remaining as usize).min(buf.len());
             let n = file
                 .read(&mut buf[..to_read])
@@ -1229,6 +1238,39 @@ impl PeerSession {
             }
             stream.write_all(&buf[..n]).await?;
             remaining -= n as u64;
+            sent += n as u64;
+
+            // Flush the initial 128 KiB immediately so drag-out headers and small assets arrive in 1 RTT;
+            // then pace bulk chunks when live video streams are active over Relay or WAN Direct so background
+            // blob uploads never spike RTT or starve interactive video frames.
+            if sent > 128 * 1024 {
+                let active_video = self
+                    .host_diag
+                    .read()
+                    .map(|d| d.active_streams > 0)
+                    .unwrap_or(false);
+                if active_video {
+                    let pace_bps: Option<u64> = if matches!(self.backend.video_path(), VideoPath::Relay(_)) {
+                        Some(RELAY_BLOB_PACE_BPS)
+                    } else if matches!(self.link_telemetry().mode, LinkMode::WanDirect) {
+                        Some(WAN_DIRECT_BLOB_PACE_BPS)
+                    } else {
+                        None
+                    };
+                    if let Some(limit_bps) = pace_bps {
+                        pace_window_bytes += n as u64;
+                        let expected = Duration::from_secs_f64(pace_window_bytes as f64 / limit_bps as f64);
+                        let elapsed = pace_window_start.elapsed();
+                        if expected > elapsed {
+                            tokio::time::sleep(expected - elapsed).await;
+                        }
+                        if pace_window_start.elapsed() >= Duration::from_secs(1) {
+                            pace_window_start = Instant::now();
+                            pace_window_bytes = 0;
+                        }
+                    }
+                }
+            }
         }
         stream.finish();
         Ok(())

@@ -2742,6 +2742,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     private var deferredResetScheduled: Bool = false
     private var committedPrefixLength: Int = 0
     private var activeHardwarePresses: [UIKeyboardHIDUsage: (keyCode: UInt32, mods: UInt32)] = [:]
+    private var hardwareRepeatTasks: [UIKeyboardHIDUsage: Task<Void, Never>] = [:]
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2769,6 +2770,9 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     }
 
     deinit {
+        for task in hardwareRepeatTasks.values {
+            task.cancel()
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -2777,13 +2781,65 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private static func isRepeatableSpecialKeyCode(_ macCode: UInt32) -> Bool {
+        switch macCode {
+        case MacKeyCodes.left, MacKeyCodes.right, MacKeyCodes.up, MacKeyCodes.down,
+             MacKeyCodes.delete, MacKeyCodes.forwardDelete,
+             MacKeyCodes.pageUp, MacKeyCodes.pageDown,
+             MacKeyCodes.tab, MacKeyCodes.space:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func cancelHardwareRepeat(for usage: UIKeyboardHIDUsage) {
+        hardwareRepeatTasks.removeValue(forKey: usage)?.cancel()
+    }
+
+    private func cancelAllHardwareRepeats() {
+        for task in hardwareRepeatTasks.values {
+            task.cancel()
+        }
+        hardwareRepeatTasks.removeAll()
+    }
+
+    private func startHardwareRepeatIfNeeded(usage: UIKeyboardHIDUsage, keyCode: UInt32, mods: UInt32) {
+        cancelHardwareRepeat(for: usage)
+        guard Self.isRepeatableSpecialKeyCode(keyCode) else { return }
+        let explicitMods: UInt32? = mods != 0 ? mods : nil
+        // UIKit `pressesBegan` fires only once on physical key-down (never auto-repeating while held).
+        // Drive continuous key-down repeats locally until `pressesEnded` / `pressesCancelled`.
+        hardwareRepeatTasks[usage] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(360))
+            while !Task.isCancelled {
+                guard let self,
+                      let active = self.activeHardwarePresses[usage],
+                      active.keyCode == keyCode,
+                      active.mods == mods else {
+                    break
+                }
+                self.onHardwareKeyEvent?(keyCode, true, true, explicitMods)
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
     func releaseAllActiveHardwarePresses() {
+        cancelAllHardwareRepeats()
         guard !activeHardwarePresses.isEmpty else { return }
         let entries = Array(activeHardwarePresses.values)
         activeHardwarePresses.removeAll()
         for entry in entries {
             onHardwareKeyEvent?(entry.keyCode, false, false, entry.mods != 0 ? entry.mods : nil)
         }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil {
+            releaseAllActiveHardwarePresses()
+        }
+        super.willMove(toWindow: newWindow)
     }
 
     override func deleteBackward() {
@@ -2926,6 +2982,9 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
                 let isRepeat = activeHardwarePresses[key.keyCode] != nil
                 activeHardwarePresses[key.keyCode] = (special, mods)
                 onHardwareKeyEvent?(special, true, isRepeat, explicitMods)
+                if !isRepeat {
+                    startHardwareRepeatIfNeeded(usage: key.keyCode, keyCode: special, mods: mods)
+                }
             } else if (mods & (MacModifiers.command | MacModifiers.control | MacModifiers.option)) != 0,
                       let code = Self.mapShortcutHIDUsage(key.keyCode, fallbackChar: key.charactersIgnoringModifiers.first) {
                 resetToSentinel()
@@ -2945,6 +3004,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
         var unhandled = Set<UIPress>()
         for press in presses {
             if let usage = press.key?.keyCode {
+                cancelHardwareRepeat(for: usage)
                 if let entry = activeHardwarePresses.removeValue(forKey: usage) {
                     onHardwareKeyEvent?(entry.keyCode, false, false, entry.mods != 0 ? entry.mods : nil)
                     continue
@@ -2952,6 +3012,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
                 if usage == .keyboardLeftGUI || usage == .keyboardRightGUI {
                     let cmdUsages = activeHardwarePresses.compactMap { ($0.value.mods & MacModifiers.command) != 0 ? $0.key : nil }
                     for cmdUsage in cmdUsages {
+                        cancelHardwareRepeat(for: cmdUsage)
                         if let entry = activeHardwarePresses.removeValue(forKey: cmdUsage) {
                             onHardwareKeyEvent?(entry.keyCode, false, false, entry.mods != 0 ? entry.mods : nil)
                         }
@@ -2968,8 +3029,13 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var unhandled = Set<UIPress>()
         for press in presses {
-            if let usage = press.key?.keyCode, let entry = activeHardwarePresses.removeValue(forKey: usage) {
-                onHardwareKeyEvent?(entry.keyCode, false, false, entry.mods != 0 ? entry.mods : nil)
+            if let usage = press.key?.keyCode {
+                cancelHardwareRepeat(for: usage)
+                if let entry = activeHardwarePresses.removeValue(forKey: usage) {
+                    onHardwareKeyEvent?(entry.keyCode, false, false, entry.mods != 0 ? entry.mods : nil)
+                } else {
+                    unhandled.insert(press)
+                }
             } else {
                 unhandled.insert(press)
             }
@@ -2995,6 +3061,7 @@ private final class DirectRemoteIMETextField: UITextField, UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
+        releaseAllActiveHardwarePresses()
         flushCommittedTextIfIdle(allowImmediateReset: true)
         onComposingPreview?("")
         onEditingStateChanged?(false)
@@ -3271,8 +3338,13 @@ private struct MacKeyboardAndIMEDock: View {
                     ) { _ in
                         viewModel.toggleStickyModifier(MacModifiers.shift)
                     }
-                    IOSSimKeyCap(label: "⌫", repeatable: true, height: 36) { rep in
-                        viewModel.sendKeyTap(keyCode: MacKeyCodes.delete, isRepeat: rep)
+                    IOSSimKeyCap(
+                        label: "⌫",
+                        repeatable: true,
+                        height: 36,
+                        onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                    ) { rep in
+                        viewModel.sendKeyTap(keyCode: MacKeyCodes.delete, isRepeat: rep, preserveStickyModifiers: true)
                     }
 
                     Button(action: onToggleIME) {
@@ -3425,18 +3497,30 @@ private struct MacKeyboardAndIMEDock: View {
                                 }
                                 .frame(width: unit * 1.0)
 
-                                IOSSimKeyCap(label: L10n.t("kbd.space"), repeatable: true) { rep in
-                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.space, isRepeat: rep)
+                                IOSSimKeyCap(
+                                    label: L10n.t("kbd.space"),
+                                    repeatable: true,
+                                    onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                                ) { rep in
+                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.space, isRepeat: rep, preserveStickyModifiers: true)
                                 }
                                 .frame(width: unit * 1.85)
 
-                                IOSSimKeyCap(label: "⌫", repeatable: true) { rep in
-                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.delete, isRepeat: rep)
+                                IOSSimKeyCap(
+                                    label: "⌫",
+                                    repeatable: true,
+                                    onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                                ) { rep in
+                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.delete, isRepeat: rep, preserveStickyModifiers: true)
                                 }
                                 .frame(width: unit * 1.1)
 
-                                IOSSimKeyCap(label: "⌦", repeatable: true) { rep in
-                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.forwardDelete, isRepeat: rep)
+                                IOSSimKeyCap(
+                                    label: "⌦",
+                                    repeatable: true,
+                                    onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                                ) { rep in
+                                    viewModel.sendKeyTap(keyCode: MacKeyCodes.forwardDelete, isRepeat: rep, preserveStickyModifiers: true)
                                 }
                                 .frame(width: unit * 0.95)
 
@@ -3481,11 +3565,20 @@ private struct MacKeyboardAndIMEDock: View {
                             IOSSimKeyCap(label: "Home") { rep in
                                 viewModel.sendKeyTap(keyCode: MacKeyCodes.home, isRepeat: rep)
                             }
-                            IOSSimKeyCap(label: "PgUp", repeatable: true) { rep in
-                                viewModel.sendKeyTap(keyCode: MacKeyCodes.pageUp, isRepeat: rep)
+                            IOSSimKeyCap(
+                                label: "PgUp",
+                                repeatable: true,
+                                onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                            ) { rep in
+                                viewModel.sendKeyTap(keyCode: MacKeyCodes.pageUp, isRepeat: rep, preserveStickyModifiers: true)
                             }
-                            IOSSimKeyCap(label: "↑", emphasized: true, repeatable: true) { rep in
-                                viewModel.sendKeyTap(keyCode: MacKeyCodes.up, isRepeat: rep)
+                            IOSSimKeyCap(
+                                label: "↑",
+                                emphasized: true,
+                                repeatable: true,
+                                onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                            ) { rep in
+                                viewModel.sendKeyTap(keyCode: MacKeyCodes.up, isRepeat: rep, preserveStickyModifiers: true)
                             }
                             IOSSimKeyCap(label: "End") { rep in
                                 viewModel.sendKeyTap(keyCode: MacKeyCodes.end, isRepeat: rep)
@@ -3506,17 +3599,36 @@ private struct MacKeyboardAndIMEDock: View {
                             IOSSimKeyCap(label: "⌘Z", subtitle: L10n.t("kbd.undo")) { _ in
                                 viewModel.sendKeyTap(keyCode: MacKeyCodes.z, explicitModifiers: MacModifiers.command)
                             }
-                            IOSSimKeyCap(label: "PgDn", repeatable: true) { rep in
-                                viewModel.sendKeyTap(keyCode: MacKeyCodes.pageDown, isRepeat: rep)
+                            IOSSimKeyCap(
+                                label: "PgDn",
+                                repeatable: true,
+                                onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                            ) { rep in
+                                viewModel.sendKeyTap(keyCode: MacKeyCodes.pageDown, isRepeat: rep, preserveStickyModifiers: true)
                             }
-                            IOSSimKeyCap(label: "←", emphasized: true, repeatable: true) { rep in
-                                viewModel.sendKeyTap(keyCode: MacKeyCodes.left, isRepeat: rep)
+                            IOSSimKeyCap(
+                                label: "←",
+                                emphasized: true,
+                                repeatable: true,
+                                onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                            ) { rep in
+                                viewModel.sendKeyTap(keyCode: MacKeyCodes.left, isRepeat: rep, preserveStickyModifiers: true)
                             }
-                            IOSSimKeyCap(label: "↓", emphasized: true, repeatable: true) { rep in
-                                viewModel.sendKeyTap(keyCode: MacKeyCodes.down, isRepeat: rep)
+                            IOSSimKeyCap(
+                                label: "↓",
+                                emphasized: true,
+                                repeatable: true,
+                                onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                            ) { rep in
+                                viewModel.sendKeyTap(keyCode: MacKeyCodes.down, isRepeat: rep, preserveStickyModifiers: true)
                             }
-                            IOSSimKeyCap(label: "→", emphasized: true, repeatable: true) { rep in
-                                viewModel.sendKeyTap(keyCode: MacKeyCodes.right, isRepeat: rep)
+                            IOSSimKeyCap(
+                                label: "→",
+                                emphasized: true,
+                                repeatable: true,
+                                onRelease: { viewModel.clearStickyModifiersIfNeeded() }
+                            ) { rep in
+                                viewModel.sendKeyTap(keyCode: MacKeyCodes.right, isRepeat: rep, preserveStickyModifiers: true)
                             }
                         }
 
@@ -3588,10 +3700,22 @@ private struct IOSSimKeyCap: View {
     var emphasized: Bool = false
     var repeatable: Bool = false
     var height: CGFloat = 39
+    var onRelease: (() -> Void)? = nil
     let onTrigger: (_ isRepeat: Bool) -> Void
 
     @State private var isPressed = false
     @State private var repeatTask: Task<Void, Never>?
+    @GestureState private var isTouchActive = false
+
+    private func finishPress() {
+        let wasPressed = isPressed
+        isPressed = false
+        repeatTask?.cancel()
+        repeatTask = nil
+        if wasPressed {
+            onRelease?()
+        }
+    }
 
     var body: some View {
         let bgColor: Color = active
@@ -3626,6 +3750,9 @@ private struct IOSSimKeyCap: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($isTouchActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { _ in
                     guard !isPressed else { return }
                     isPressed = true
@@ -3637,21 +3764,22 @@ private struct IOSSimKeyCap: View {
                             try? await Task.sleep(for: .milliseconds(360))
                             while !Task.isCancelled {
                                 onTrigger(true)
-                                try? await Task.sleep(for: .milliseconds(62))
+                                try? await Task.sleep(for: .milliseconds(55))
                             }
                         }
                     }
                 }
                 .onEnded { _ in
-                    isPressed = false
-                    repeatTask?.cancel()
-                    repeatTask = nil
+                    finishPress()
                 }
         )
+        .onChange(of: isTouchActive) { _, activeNow in
+            if !activeNow && isPressed {
+                finishPress()
+            }
+        }
         .onDisappear {
-            isPressed = false
-            repeatTask?.cancel()
-            repeatTask = nil
+            finishPress()
         }
     }
 }

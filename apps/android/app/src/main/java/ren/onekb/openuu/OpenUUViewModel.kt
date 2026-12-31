@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -977,6 +978,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         val snap = IdentitySnapshot.parse(OpenUUNativeBridge.nativeGetIdentityJson(runtimeHandle))
         _identity.value = snap
         _deviceBook.value = deviceBookRepo.syncFromTrustedPeers(snap.trustedPeers)
+        startScheduledBackupRelayChecksIfNeeded()
     }
 
     private fun updateReconnectingHostLabel() {
@@ -2392,13 +2394,24 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         )
     }
 
-    fun sendKeyTap(keyCode: Int, explicitModifiers: Int? = null, isRepeat: Boolean = false) {
+    fun clearStickyModifiersIfNeeded() {
+        if (_stickyModifiers.value != 0) {
+            _stickyModifiers.value = 0
+        }
+    }
+
+    fun sendKeyTap(
+        keyCode: Int,
+        explicitModifiers: Int? = null,
+        isRepeat: Boolean = false,
+        preserveStickyModifiers: Boolean = false
+    ) {
         val winId = activeWindowIdAtomic
         if (runtimeHandle == 0L || winId == 0) return
         val mods = explicitModifiers ?: _stickyModifiers.value
         OpenUUNativeBridge.nativeSendKeyEvent(runtimeHandle, winId, keyCode, true, isRepeat, mods)
         OpenUUNativeBridge.nativeSendKeyEvent(runtimeHandle, winId, keyCode, false, false, mods)
-        if (!isRepeat && explicitModifiers == null && _stickyModifiers.value != 0) {
+        if (!preserveStickyModifiers && !isRepeat && explicitModifiers == null && _stickyModifiers.value != 0) {
             _stickyModifiers.value = 0
         }
     }
@@ -2631,6 +2644,176 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
             appendLog(L10n.t("vm.log_wan_saved", config.coordUrl))
         } else {
             appendLog(L10n.t("vm.log_wan_fail", rc))
+        }
+    }
+
+    private val _isFetchingBackupRelays = MutableStateFlow(false)
+    val isFetchingBackupRelays: StateFlow<Boolean> = _isFetchingBackupRelays.asStateFlow()
+    private val _pendingBackupRelayProposal = MutableStateFlow<Pair<WanConfig, List<String>>?>(null)
+    val pendingBackupRelayProposal: StateFlow<Pair<WanConfig, List<String>>?> = _pendingBackupRelayProposal.asStateFlow()
+    private var backupRelayScheduleStarted = false
+
+    private fun startScheduledBackupRelayChecksIfNeeded() {
+        if (BuildConfig.OPENUU_PLAY || backupRelayScheduleStarted) return
+        backupRelayScheduleStarted = true
+        viewModelScope.launch {
+            delay(2500L)
+            runDailyBackupRelayCheckIfDue()
+            while (true) {
+                delay(6L * 3600L * 1000L)
+                runDailyBackupRelayCheckIfDue()
+            }
+        }
+    }
+
+    private fun computeMergedBackupConfig(base: WanConfig, arr: JSONArray): Triple<WanConfig, List<String>, Boolean> {
+        val cloudUrls = ArrayList<String>(arr.length())
+        val cloudTokens = LinkedHashMap<String, String>()
+        for (i in 0 until arr.length()) {
+            val itemObj = arr.optJSONObject(i) ?: continue
+            val u = itemObj.optString("url", "").trim()
+            if (u.isNotEmpty()) {
+                cloudUrls.add(u)
+                val tok = itemObj.optString("auth_token", "").trim()
+                if (tok.isNotEmpty()) cloudTokens[u.lowercase()] = tok
+            }
+        }
+        val oldManaged = base.managedBackupRelays.map { it.lowercase() }.toSet()
+        val nextManaged = cloudUrls.map { it.lowercase() }.toSet()
+        val merged = ArrayList<String>()
+        val mergedTokens = LinkedHashMap<String, String>()
+        val seen = HashSet<String>()
+        for (item in base.backupRelays) {
+            val t = item.trim()
+            if (t.isEmpty()) continue
+            val key = t.lowercase()
+            if (key in oldManaged && key !in nextManaged) continue
+            if (seen.add(key)) {
+                merged.add(t)
+                val ct = cloudTokens[key] ?: base.backupRelayTokens[t]
+                if (!ct.isNullOrBlank()) mergedTokens[t] = ct.trim()
+            }
+        }
+        for (c in cloudUrls) {
+            val key = c.lowercase()
+            if (seen.add(key)) {
+                merged.add(c)
+                val ct = cloudTokens[key]
+                if (!ct.isNullOrBlank()) mergedTokens[c] = ct
+            }
+        }
+        val curClean = base.backupRelays.map { it.trim() }.filter { it.isNotEmpty() }
+        val curToks = base.backupRelayTokens.filter { it.value.isNotBlank() }
+        val hasDiff = curClean.map { it.lowercase() } != merged.map { it.lowercase() } || curToks != mergedTokens
+        val out = base.copy(
+            backupRelays = merged,
+            backupRelayTokens = mergedTokens,
+            managedBackupRelays = cloudUrls,
+            backupRelaysClaimed = true
+        )
+        return Triple(out, cloudUrls, hasDiff)
+    }
+
+    private suspend fun runDailyBackupRelayCheckIfDue() {
+        if (BuildConfig.OPENUU_PLAY || runtimeHandle == 0L || _isFetchingBackupRelays.value || _pendingBackupRelayProposal.value != null) return
+        val cfg = _identity.value.wanConfig
+        if (cfg.lanOnly) return
+        if (cfg.backupRelaysClaimed && cfg.backupRelaysMuteAutoCheck) return
+        val nowMs = System.currentTimeMillis()
+        if (cfg.backupRelaysClaimed && cfg.backupRelaysLastCheckMs > 0L && (nowMs - cfg.backupRelaysLastCheckMs) < 24L * 3600L * 1000L) return
+        val coordBase = cfg.coordUrl.trim().trimEnd('/')
+        if (coordBase.isEmpty()) return
+
+        val fetchedArr: JSONArray? = withContext(Dispatchers.IO) {
+            runCatching {
+                val conn = (java.net.URL("$coordBase/v1/relay-pool").openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching null
+                    val obj = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    if (!obj.optBoolean("ok", false)) null else obj.optJSONArray("relays")
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+        }
+        if (fetchedArr == null) return
+        val stamped = _identity.value.wanConfig.copy(backupRelaysLastCheckMs = nowMs)
+        val (mergedCfg, cloudUrls, hasDiff) = computeMergedBackupConfig(stamped, fetchedArr)
+        if (!cfg.backupRelaysClaimed) {
+            OpenUUNativeBridge.nativeSetWanConfigJson(runtimeHandle, mergedCfg.toJson())
+            refreshIdentityAndDeviceBook()
+            return
+        }
+        OpenUUNativeBridge.nativeSetWanConfigJson(runtimeHandle, stamped.toJson())
+        refreshIdentityAndDeviceBook()
+        if (hasDiff) {
+            _pendingBackupRelayProposal.value = mergedCfg to cloudUrls
+        }
+    }
+
+    fun applyPendingBackupRelayProposal() {
+        val prop = _pendingBackupRelayProposal.value?.first ?: return
+        _pendingBackupRelayProposal.value = null
+        saveWanConfig(prop.copy(backupRelaysMuteAutoCheck = false, backupRelaysLastCheckMs = System.currentTimeMillis()))
+    }
+
+    fun dismissPendingBackupRelayProposal() {
+        _pendingBackupRelayProposal.value = null
+    }
+
+    fun muteBackupRelayDailyChecks() {
+        _pendingBackupRelayProposal.value = null
+        val next = _identity.value.wanConfig.copy(backupRelaysMuteAutoCheck = true)
+        OpenUUNativeBridge.nativeSetWanConfigJson(runtimeHandle, next.toJson())
+        refreshIdentityAndDeviceBook()
+    }
+
+    fun fetchLatestBackupRelays(
+        draft: WanConfig,
+        onDone: (WanConfig?) -> Unit
+    ) {
+        if (_isFetchingBackupRelays.value || runtimeHandle == 0L) return
+        val coordBase = draft.coordUrl.trim().trimEnd('/')
+        if (coordBase.isEmpty() || draft.lanOnly) {
+            onDone(null)
+            return
+        }
+        _isFetchingBackupRelays.value = true
+        viewModelScope.launch {
+            val resultCfg: WanConfig? = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = (java.net.URL("$coordBase/v1/relay-pool").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 4000
+                        readTimeout = 4000
+                    }
+                    try {
+                        if (conn.responseCode !in 200..299) return@runCatching null
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        val obj = JSONObject(body)
+                        if (!obj.optBoolean("ok", false)) return@runCatching null
+                        val arr = obj.optJSONArray("relays") ?: return@runCatching null
+                        val (merged, _, _) = computeMergedBackupConfig(draft, arr)
+                        val nextCfg = merged.copy(
+                            backupRelaysMuteAutoCheck = false,
+                            backupRelaysLastCheckMs = System.currentTimeMillis()
+                        ).let { if (BuildConfig.OPENUU_PLAY) it.forPlay() else it }
+                        OpenUUNativeBridge.nativeSetWanConfigJson(runtimeHandle, nextCfg.toJson())
+                        nextCfg
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrNull()
+            }
+            _isFetchingBackupRelays.value = false
+            if (resultCfg != null) {
+                refreshIdentityAndDeviceBook()
+            }
+            onDone(resultCfg)
         }
     }
 

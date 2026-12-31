@@ -3,6 +3,25 @@ import SwiftTerm
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Transport Protocol
+
+protocol RemoteToolsTransportSink: AnyObject {
+    @discardableResult
+    func sendFsRequestJSON(_ json: String) -> Bool
+    @discardableResult
+    func uploadFile(transferID: String, localPath: String, remotePath: String, offset: UInt64) -> Bool
+    @discardableResult
+    func downloadFile(reqID: UInt64, transferID: String, remotePath: String, localDestPath: String, offset: UInt64) -> Bool
+    func cancelFileTransfer(_ transferID: String)
+    func openTerminal(termID: UInt32, cols: UInt32, rows: UInt32, shell: String, cwd: String)
+    func writeTerminal(termID: UInt32, data: Data)
+    func resizeTerminal(termID: UInt32, cols: UInt32, rows: UInt32)
+    func closeTerminal(termID: UInt32)
+    func sendTerminalCredit(termID: UInt32, bytes: UInt32)
+}
+
+extension OpenUUBridge: RemoteToolsTransportSink {}
+
 // MARK: - Models
 
 struct FsTransferItem: Identifiable, Sendable {
@@ -16,6 +35,8 @@ struct FsTransferItem: Identifiable, Sendable {
     var state: UInt32 // 0=completed, 1=started, 2=progress, 3=failed, 4=cancelled
     var error: String
     var linkMode: String
+    var isDirectory: Bool = false
+    var subtitle: String = ""
 }
 
 struct FsPreviewContent: Identifiable {
@@ -26,6 +47,75 @@ struct FsPreviewContent: Identifiable {
     let truncated: Bool
     let totalSize: UInt64
 }
+
+// MARK: - Native Finder File/Folder Promise Delegate
+
+/// Retained by `RemoteToolsStore` across drag-out sessions because `NSFilePromiseProvider.delegate` is weak.
+final class RemoteFsPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
+    private static let promiseQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "ren.onekb.openuu.remotefs.promise"
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+
+    let id = UUID()
+    let entry: FsEntryModel
+    private let onPromiseDropped: @Sendable (FsEntryModel, URL, Data?, UUID) -> Void
+
+    init(
+        entry: FsEntryModel,
+        onPromiseDropped: @escaping @Sendable (FsEntryModel, URL, Data?, UUID) -> Void
+    ) {
+        self.entry = entry
+        self.onPromiseDropped = onPromiseDropped
+        super.init()
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        Self.promiseQueue
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        let safe = RemoteToolsStore.sanitizeLocalComponent(entry.name, fallback: entry.is_dir ? "Folder" : "file.bin")
+        return "\(safe).downloading"
+    }
+
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        let fm = FileManager.default
+        do {
+            if entry.is_dir {
+                try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            } else {
+                let parent = url.deletingLastPathComponent()
+                if !fm.fileExists(atPath: parent.path) {
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                }
+                guard fm.createFile(atPath: url.path, contents: Data()) else {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError)
+                }
+            }
+        } catch {
+            completionHandler(error)
+            return
+        }
+
+        let bookmark = try? url.bookmarkData(
+            options: .minimalBookmark,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        completionHandler(nil)
+        onPromiseDropped(entry, url, bookmark, id)
+    }
+}
+
+// MARK: - Remote Terminal Tab
 
 @MainActor
 final class RemoteTerminalTab: Identifiable, ObservableObject {
@@ -162,8 +252,64 @@ private struct SwiftTermHostView: NSViewRepresentable {
 
 @MainActor
 final class RemoteToolsStore: ObservableObject {
+    private static let maxConcurrentFolderStreams = 4
+
+    enum FolderDownloadMode {
+        case directDestination(parentDir: URL, preferredName: String)
+        case promisedDragOut(placeholderURL: URL, bookmark: Data?)
+    }
+
+    private struct QueuedDownloadFile {
+        let remotePath: String
+        let localURL: URL
+        let size: UInt64
+    }
+
+    private struct FolderDownloadJob {
+        let jobID: String
+        let folderName: String
+        let remoteRootPath: String
+        let stageContainerDir: URL
+        let stagingRootDir: URL
+        let mode: FolderDownloadMode
+        var pendingListReqIDs: Set<UInt64> = []
+        var visitedRemoteDirs: Set<String> = []
+        var queuedFiles: [QueuedDownloadFile] = []
+        var activeChildTransfers: [String: (size: UInt64, transferred: UInt64)] = [:]
+        var nextChildSeq: Int = 1
+        var totalDiscoveredFiles: Int = 0
+        var completedFiles: Int = 0
+        var totalDiscoveredBytes: UInt64 = 0
+        var completedBytes: UInt64 = 0
+        var isCancelled: Bool = false
+        var failedError: String? = nil
+    }
+
+    private struct QueuedUploadFile {
+        let localURL: URL
+        let remotePath: String
+        let size: UInt64
+    }
+
+    private struct FolderUploadJob {
+        let jobID: String
+        let folderName: String
+        let localRootPath: String
+        let remoteRootPath: String
+        var pendingMkdirReqIDs: Set<UInt64> = []
+        var queuedFiles: [QueuedUploadFile] = []
+        var activeChildTransfers: [String: (size: UInt64, transferred: UInt64)] = [:]
+        var nextChildSeq: Int = 1
+        let totalFiles: Int
+        var completedFiles: Int = 0
+        let totalBytes: UInt64
+        var completedBytes: UInt64 = 0
+        var isCancelled: Bool = false
+        var failedError: String? = nil
+    }
+
     let deviceName: String
-    private weak var bridge: OpenUUBridge?
+    private weak var bridge: (any RemoteToolsTransportSink)?
     private let getLinkLabel: () -> String
 
     @Published var isSessionConnected: Bool = false
@@ -180,6 +326,7 @@ final class RemoteToolsStore: ObservableObject {
     @Published var isLoadingDir: Bool = false
     @Published var transfers: [FsTransferItem] = []
     @Published var previewItem: FsPreviewContent? = nil
+    @Published var isInternalRowDragActive: Bool = false
 
     @Published var terminalTabs: [RemoteTerminalTab] = []
     @Published var activeTermID: UInt32? = nil
@@ -194,11 +341,25 @@ final class RemoteToolsStore: ObservableObject {
     private var historyIdx: Int = -1
     private var pendingOps: [UInt64: String] = [:]
     private var downloadDestByID: [String: String] = [:]
+    private var singleDownloadTIDByReqID: [UInt64: String] = [:]
+    private var promisedFileStagingByID: [String: URL] = [:]
+
+    private var folderDownloads: [String: FolderDownloadJob] = [:]
+    private var folderListTargetByReqID: [UInt64: (jobID: String, localDir: URL)] = [:]
+    private var folderDownloadChildByReqID: [UInt64: String] = [:]
+    private var folderJobByChildDownloadTID: [String: String] = [:]
+
+    private var folderUploads: [String: FolderUploadJob] = [:]
+    private var folderUploadByMkdirReqID: [UInt64: String] = [:]
+    private var folderUploadByChildTID: [String: String] = [:]
+
+    private var retainedPromiseDelegates: [UUID: RemoteFsPromiseDelegate] = [:]
+    private var delegateCleanupTasks: [UUID: Task<Void, Never>] = [:]
 
     private var fileWindow: NSWindow?
     private var termWindow: NSWindow?
 
-    init(deviceName: String, bridge: OpenUUBridge, getLinkLabel: @escaping () -> String) {
+    init(deviceName: String, bridge: any RemoteToolsTransportSink, getLinkLabel: @escaping () -> String) {
         self.deviceName = deviceName
         self.bridge = bridge
         self.getLinkLabel = getLinkLabel
@@ -255,8 +416,12 @@ final class RemoteToolsStore: ObservableObject {
 
     func updateConnectionState(connected: Bool, statusMessage: String) {
         let becameConnected = connected && !isSessionConnected
+        let becameDisconnected = !connected && isSessionConnected
         isSessionConnected = connected
         connectionStatusText = statusMessage
+        if becameDisconnected {
+            failAllActiveTransfersOnDisconnect()
+        }
         if becameConnected {
             if let path = pendingOpenFilesPath {
                 pendingOpenFilesPath = nil
@@ -347,11 +512,11 @@ final class RemoteToolsStore: ObservableObject {
         termWindow = nil
     }
 
-    // MARK: - File Manager Actions
+    // MARK: - File Manager Navigation & CRUD
 
     func requestRoots() {
         guard isSessionConnected else { return }
-        sendFsDict(["op": "get_roots"], tag: "get_roots")
+        _ = sendFsDict(["op": "get_roots"], tag: "get_roots")
     }
 
     func navigate(to path: String) {
@@ -379,7 +544,7 @@ final class RemoteToolsStore: ObservableObject {
         guard isSessionConnected else { return }
         isLoadingDir = true
         fsError = nil
-        sendFsDict(
+        _ = sendFsDict(
             ["op": "list_dir", "path": path, "show_hidden": showHidden],
             tag: recordHistory ? "list_dir_record" : "list_dir"
         )
@@ -388,74 +553,430 @@ final class RemoteToolsStore: ObservableObject {
     func createFolder(named name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        sendFsDict(["op": "mkdir", "path": joinPath(currentPath, trimmed)], tag: "mutate")
+        _ = sendFsDict(["op": "mkdir", "path": joinPath(currentPath, trimmed)], tag: "mutate")
     }
 
     func renameEntry(_ entry: FsEntryModel, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != entry.name else { return }
-        let parent = (entry.path as NSString).deletingLastPathComponent
-        sendFsDict(["op": "rename", "from_path": entry.path, "to_path": joinPath(parent, trimmed)], tag: "mutate")
+        let parent = parentOfRemotePath(entry.path)
+        _ = sendFsDict(["op": "rename", "from_path": entry.path, "to_path": joinPath(parent, trimmed)], tag: "mutate")
     }
 
     func deleteEntries(_ targets: [FsEntryModel]) {
         for entry in targets {
-            sendFsDict(["op": "delete", "path": entry.path, "recursive": entry.is_dir], tag: "mutate")
+            _ = sendFsDict(["op": "delete", "path": entry.path, "recursive": entry.is_dir], tag: "mutate")
         }
     }
 
     func previewEntry(_ entry: FsEntryModel) {
         guard !entry.is_dir else { return }
-        sendFsDict(["op": "preview", "path": entry.path, "max_bytes": 262_144], tag: "preview")
+        _ = sendFsDict(["op": "preview", "path": entry.path, "max_bytes": 262_144], tag: "preview")
     }
+
+    // MARK: - Drag-Out Promise Creation (Files & Folders -> Controller Machine)
+
+    func makeFilePromiseProvider(for entry: FsEntryModel) -> NSFilePromiseProvider {
+        let delegate = RemoteFsPromiseDelegate(entry: entry) { [weak self] droppedEntry, placeholderURL, bookmark, delegateID in
+            Task { @MainActor [weak self] in
+                self?.handlePromiseDropped(
+                    entry: droppedEntry,
+                    placeholderURL: placeholderURL,
+                    bookmark: bookmark,
+                    delegateID: delegateID
+                )
+            }
+        }
+        let delegateID = delegate.id
+        retainedPromiseDelegates[delegateID] = delegate
+        delegateCleanupTasks[delegateID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(120))
+            guard !Task.isCancelled, let self else { return }
+            self.retainedPromiseDelegates.removeValue(forKey: delegateID)
+            self.delegateCleanupTasks.removeValue(forKey: delegateID)
+        }
+
+        let fileType: String
+        if entry.is_dir {
+            fileType = UTType.folder.identifier
+        } else {
+            let ext = (entry.name as NSString).pathExtension
+            let utType = (!ext.isEmpty ? UTType(filenameExtension: ext) : nil)
+                .flatMap { $0.conforms(to: .data) ? $0 : nil } ?? .data
+            fileType = utType.identifier
+        }
+        return NSFilePromiseProvider(fileType: fileType, delegate: delegate)
+    }
+
+    func noteTableDragSessionBegan() {
+        isInternalRowDragActive = true
+    }
+
+    func noteTableDragSessionEnded() {
+        isInternalRowDragActive = false
+        let remainingIDs = Array(retainedPromiseDelegates.keys)
+        for id in remainingIDs {
+            delegateCleanupTasks[id]?.cancel()
+            delegateCleanupTasks[id] = Task { @MainActor [weak self] in
+                // Keep delegates alive briefly after drag end so Finder's async `writePromiseTo` always resolves.
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled, let self else { return }
+                self.retainedPromiseDelegates.removeValue(forKey: id)
+                self.delegateCleanupTasks.removeValue(forKey: id)
+            }
+        }
+    }
+
+    func handlePromiseDropped(
+        entry: FsEntryModel,
+        placeholderURL: URL,
+        bookmark: Data?,
+        delegateID: UUID? = nil
+    ) {
+        if let delegateID {
+            delegateCleanupTasks[delegateID]?.cancel()
+            delegateCleanupTasks.removeValue(forKey: delegateID)
+            retainedPromiseDelegates.removeValue(forKey: delegateID)
+        }
+
+        guard bridge != nil, isSessionConnected else {
+            try? FileManager.default.removeItem(at: placeholderURL)
+            return
+        }
+
+        if entry.is_dir {
+            startFolderDownload(
+                entry,
+                mode: .promisedDragOut(placeholderURL: placeholderURL, bookmark: bookmark)
+            )
+        } else {
+            startPromisedFileDownload(entry, placeholderURL: placeholderURL, bookmark: bookmark)
+        }
+    }
+
+    // MARK: - Uploads (Files & Recursive Folders)
 
     func uploadLocalURLs(_ urls: [URL], destDir: String? = nil) {
         guard let bridge, isSessionConnected else { return }
         let targetDir = destDir ?? currentPath
-        for url in urls where !url.hasDirectoryPath {
-            let tid = "mac-up-\(UUID().uuidString.prefix(8))"
-            let remotePath = joinPath(targetDir, url.lastPathComponent)
-            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-            upsertTransfer(FsTransferItem(
-                id: tid,
-                direction: 0,
-                filename: url.lastPathComponent,
-                remotePath: remotePath,
-                localDestPath: url.path,
-                totalBytes: size,
-                transferredBytes: 0,
-                state: 1,
-                error: "",
-                linkMode: linkBadgeText
-            ))
-            _ = bridge.uploadFile(transferID: tid, localPath: url.path, remotePath: remotePath, offset: 0)
+        let fm = FileManager.default
+
+        for rawURL in urls {
+            let url = rawURL.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+
+            if isDir.boolValue {
+                startFolderUpload(localFolderURL: url, remoteParentDir: targetDir)
+            } else {
+                let tid = "mac-up-\(UUID().uuidString.prefix(8))"
+                let remotePath = joinPath(targetDir, url.lastPathComponent)
+                let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                upsertTransfer(FsTransferItem(
+                    id: tid,
+                    direction: 0,
+                    filename: url.lastPathComponent,
+                    remotePath: remotePath,
+                    localDestPath: url.path,
+                    totalBytes: size,
+                    transferredBytes: 0,
+                    state: 1,
+                    error: "",
+                    linkMode: linkBadgeText
+                ))
+                _ = bridge.uploadFile(transferID: tid, localPath: url.path, remotePath: remotePath, offset: 0)
+            }
         }
     }
 
+    private func startFolderUpload(localFolderURL: URL, remoteParentDir: String) {
+        guard isSessionConnected else { return }
+        let fm = FileManager.default
+        let folderName = localFolderURL.lastPathComponent
+        let remoteRoot = joinPath(remoteParentDir, folderName)
+        let jobID = "mac-fup-\(UUID().uuidString.prefix(8))"
+
+        var remoteDirsToCreate: [String] = [remoteRoot]
+        var filesToUpload: [QueuedUploadFile] = []
+        var totalBytes: UInt64 = 0
+        let resolvedRootURL = localFolderURL.resolvingSymlinksInPath().standardizedFileURL
+        let rootPath = resolvedRootURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+
+        if let enumerator = fm.enumerator(
+            at: resolvedRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: []
+        ) {
+            for case let itemURL as URL in enumerator {
+                let values = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+                if values?.isSymbolicLink == true {
+                    if values?.isDirectory == true {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                let itemPath = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard itemPath.hasPrefix(rootPrefix) else { continue }
+                let relSubpath = String(itemPath.dropFirst(rootPrefix.count))
+                let relParts = relSubpath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                guard !relParts.isEmpty else { continue }
+                var remoteItemPath = remoteRoot
+                for part in relParts {
+                    remoteItemPath = joinPath(remoteItemPath, part)
+                }
+
+                if values?.isDirectory == true {
+                    remoteDirsToCreate.append(remoteItemPath)
+                } else {
+                    let fSize = UInt64(max(0, values?.fileSize ?? 0))
+                    totalBytes += fSize
+                    filesToUpload.append(QueuedUploadFile(
+                        localURL: itemURL,
+                        remotePath: remoteItemPath,
+                        size: fSize
+                    ))
+                }
+            }
+        }
+
+        var job = FolderUploadJob(
+            jobID: jobID,
+            folderName: folderName,
+            localRootPath: localFolderURL.path,
+            remoteRootPath: remoteRoot,
+            queuedFiles: filesToUpload,
+            totalFiles: filesToUpload.count,
+            totalBytes: totalBytes
+        )
+
+        for dirPath in remoteDirsToCreate {
+            if let reqID = sendFsDict(["op": "mkdir", "path": dirPath], tag: "folder_upload_mkdir") {
+                job.pendingMkdirReqIDs.insert(reqID)
+                folderUploadByMkdirReqID[reqID] = jobID
+            }
+        }
+
+        folderUploads[jobID] = job
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 0,
+            filename: folderName,
+            remotePath: remoteRoot,
+            localDestPath: localFolderURL.path,
+            totalBytes: totalBytes,
+            transferredBytes: 0,
+            state: 1,
+            error: "",
+            linkMode: linkBadgeText,
+            isDirectory: true,
+            subtitle: filesToUpload.isEmpty ? "正在创建目录…" : "0 / \(filesToUpload.count) 个文件"
+        ))
+
+        pumpFolderUploadQueue(jobID)
+        checkFolderUploadCompletion(jobID)
+    }
+
+    private func pumpFolderUploadQueue(_ jobID: String) {
+        guard let bridge, isSessionConnected, var job = folderUploads[jobID] else { return }
+        guard !job.isCancelled, job.failedError == nil else { return }
+
+        while job.activeChildTransfers.count < Self.maxConcurrentFolderStreams && !job.queuedFiles.isEmpty {
+            let next = job.queuedFiles.removeFirst()
+            let childTID = "\(jobID)-u\(job.nextChildSeq)"
+            job.nextChildSeq += 1
+            job.activeChildTransfers[childTID] = (size: next.size, transferred: 0)
+            folderUploadByChildTID[childTID] = jobID
+            _ = bridge.uploadFile(
+                transferID: childTID,
+                localPath: next.localURL.path,
+                remotePath: next.remotePath,
+                offset: 0
+            )
+        }
+        folderUploads[jobID] = job
+    }
+
+    private func updateFolderUploadProgressUI(_ jobID: String) {
+        guard let job = folderUploads[jobID] else { return }
+        let inFlight = job.activeChildTransfers.values.reduce(UInt64(0)) { $0 + $1.transferred }
+        let transferred = min(job.totalBytes, job.completedBytes + inFlight)
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 0,
+            filename: job.folderName,
+            remotePath: job.remoteRootPath,
+            localDestPath: job.localRootPath,
+            totalBytes: job.totalBytes,
+            transferredBytes: transferred,
+            state: 2,
+            error: "",
+            linkMode: linkBadgeText,
+            isDirectory: true,
+            subtitle: "\(job.completedFiles) / \(job.totalFiles) 个文件"
+        ))
+    }
+
+    private func checkFolderUploadCompletion(_ jobID: String) {
+        guard let job = folderUploads[jobID] else { return }
+        guard !job.isCancelled,
+              job.failedError == nil,
+              job.pendingMkdirReqIDs.isEmpty,
+              job.queuedFiles.isEmpty,
+              job.activeChildTransfers.isEmpty else {
+            return
+        }
+        folderUploads.removeValue(forKey: jobID)
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 0,
+            filename: job.folderName,
+            remotePath: job.remoteRootPath,
+            localDestPath: job.localRootPath,
+            totalBytes: job.totalBytes,
+            transferredBytes: job.totalBytes,
+            state: 0,
+            error: "",
+            linkMode: linkBadgeText,
+            isDirectory: true,
+            subtitle: job.totalFiles == 0 ? "空文件夹" : "共 \(job.totalFiles) 个文件"
+        ))
+        if fileWindow?.isVisible == true {
+            listDir(currentPath, recordHistory: false)
+        }
+    }
+
+    private func failFolderUploadJob(_ jobID: String, error: String) {
+        guard var job = folderUploads[jobID], !job.isCancelled else { return }
+        job.failedError = error
+        let activeIDs = Array(job.activeChildTransfers.keys)
+        job.activeChildTransfers.removeAll()
+        job.queuedFiles.removeAll()
+        folderUploads.removeValue(forKey: jobID)
+        for childTID in activeIDs {
+            folderUploadByChildTID.removeValue(forKey: childTID)
+            bridge?.cancelFileTransfer(childTID)
+        }
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 0,
+            filename: job.folderName,
+            remotePath: job.remoteRootPath,
+            localDestPath: job.localRootPath,
+            totalBytes: job.totalBytes,
+            transferredBytes: job.completedBytes,
+            state: 3,
+            error: error,
+            linkMode: linkBadgeText,
+            isDirectory: true
+        ))
+    }
+
+    // MARK: - Downloads (Single File & Recursive Folder)
+
     func downloadEntryWithSavePanel(_ entry: FsEntryModel) {
-        guard !entry.is_dir else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = entry.name
+        if entry.is_dir {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = true
+            panel.message = "选择保存文件夹「\(entry.name)」的本地目录"
+            panel.prompt = "下载到此目录"
+            guard panel.runModal() == .OK, let parentDir = panel.url else { return }
+            startFolderDownload(
+                entry,
+                mode: .directDestination(
+                    parentDir: parentDir,
+                    preferredName: Self.sanitizeLocalComponent(entry.name, fallback: "Folder")
+                )
+            )
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = entry.name
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let dest = panel.url else { return }
+            startDownload(entry, to: dest.path)
+        }
+    }
+
+    func downloadEntriesWithFolderPicker(_ targets: [FsEntryModel]) {
+        guard !targets.isEmpty else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
-        startDownload(entry, to: dest.path)
+        panel.message = "选择保存所选 \(targets.count) 项的本地目录"
+        panel.prompt = "下载到此目录"
+        guard panel.runModal() == .OK, let destDir = panel.url else { return }
+        downloadEntries(targets, toDirectory: destDir)
     }
 
     func downloadEntriesToDownloadsFolder(_ targets: [FsEntryModel]) {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
-        for entry in targets where !entry.is_dir {
-            let dest = downloads.appendingPathComponent(entry.name).path
-            startDownload(entry, to: dest)
+        downloadEntries(targets, toDirectory: downloads)
+    }
+
+    func downloadEntries(_ targets: [FsEntryModel], toDirectory parentDir: URL) {
+        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        for entry in targets {
+            let cleanName = Self.sanitizeLocalComponent(entry.name, fallback: entry.is_dir ? "Folder" : "file.bin")
+            if entry.is_dir {
+                startFolderDownload(
+                    entry,
+                    mode: .directDestination(parentDir: parentDir, preferredName: cleanName)
+                )
+            } else {
+                let destURL = DragOutTransferCoordinator.uniqueDestinationURL(
+                    in: parentDir,
+                    preferredName: cleanName,
+                    isDirectory: false
+                )
+                startDownload(entry, to: destURL.path)
+            }
         }
     }
 
-    private func startDownload(_ entry: FsEntryModel, to localDestPath: String) {
+    private func startPromisedFileDownload(_ entry: FsEntryModel, placeholderURL: URL, bookmark: Data?) {
+        guard bridge != nil, isSessionConnected else {
+            try? FileManager.default.removeItem(at: placeholderURL)
+            return
+        }
+        let tid = "mac-pdl-\(UUID().uuidString.prefix(8))"
+        let cleanName = Self.sanitizeLocalComponent(entry.name, fallback: "file.bin")
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openuu-fs-dragdl-\(tid)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stagedFileURL = stageDir.appendingPathComponent(cleanName)
+        promisedFileStagingByID[tid] = stagedFileURL
+
+        DragOutTransferCoordinator.shared.registerExternalPromisedTransfer(
+            blobID: tid,
+            filename: cleanName,
+            totalBytes: entry.size,
+            isDirectory: false,
+            placeholderURL: placeholderURL,
+            bookmark: bookmark,
+            onCancel: { [weak self] in
+                self?.cancelTransfer(tid, initiatedByCoordinator: true)
+            },
+            onFinalizedURL: { [weak self] finalURL in
+                self?.updateCompletedLocalDest(tid: tid, finalPath: finalURL.path)
+            }
+        )
+
+        startDownload(entry, to: stagedFileURL.path, customTransferID: tid)
+    }
+
+    private func startDownload(_ entry: FsEntryModel, to localDestPath: String, customTransferID: String? = nil) {
         guard let bridge, isSessionConnected else { return }
-        let tid = "mac-dl-\(UUID().uuidString.prefix(8))"
+        let tid = customTransferID ?? "mac-dl-\(UUID().uuidString.prefix(8))"
         let reqID = nextReqID
         nextReqID += 1
         downloadDestByID[tid] = localDestPath
+        singleDownloadTIDByReqID[reqID] = tid
         upsertTransfer(FsTransferItem(
             id: tid,
             direction: 1,
@@ -471,8 +992,389 @@ final class RemoteToolsStore: ObservableObject {
         _ = bridge.downloadFile(reqID: reqID, transferID: tid, remotePath: entry.path, localDestPath: localDestPath, offset: 0)
     }
 
-    func cancelTransfer(_ tid: String) {
+    func startFolderDownload(_ entry: FsEntryModel, mode: FolderDownloadMode) {
+        guard isSessionConnected else {
+            if case .promisedDragOut(let placeholderURL, _) = mode {
+                try? FileManager.default.removeItem(at: placeholderURL)
+            }
+            return
+        }
+
+        let jobID = "mac-fdl-\(UUID().uuidString.prefix(8))"
+        let cleanFolderName = Self.sanitizeLocalComponent(entry.name, fallback: "Folder")
+        let stageContainer = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openuu-folder-dl-\(jobID)", isDirectory: true)
+        let stagingRoot = stageContainer.appendingPathComponent(cleanFolderName, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+        } catch {
+            if case .promisedDragOut(let placeholderURL, _) = mode {
+                try? FileManager.default.removeItem(at: placeholderURL)
+            }
+            fsError = "无法创建本地临时目录：\(error.localizedDescription)"
+            return
+        }
+
+        var initialDestDisplay = ""
+        switch mode {
+        case .directDestination(let parentDir, let preferredName):
+            initialDestDisplay = parentDir.appendingPathComponent(preferredName).path
+        case .promisedDragOut(let placeholderURL, let bookmark):
+            initialDestDisplay = placeholderURL.deletingLastPathComponent().appendingPathComponent(cleanFolderName).path
+            DragOutTransferCoordinator.shared.registerExternalPromisedTransfer(
+                blobID: jobID,
+                filename: cleanFolderName,
+                totalBytes: 0,
+                isDirectory: true,
+                placeholderURL: placeholderURL,
+                bookmark: bookmark,
+                onCancel: { [weak self] in
+                    self?.cancelTransfer(jobID, initiatedByCoordinator: true)
+                },
+                onFinalizedURL: { [weak self] finalURL in
+                    self?.updateCompletedLocalDest(tid: jobID, finalPath: finalURL.path)
+                }
+            )
+        }
+
+        var job = FolderDownloadJob(
+            jobID: jobID,
+            folderName: cleanFolderName,
+            remoteRootPath: entry.path,
+            stageContainerDir: stageContainer,
+            stagingRootDir: stagingRoot,
+            mode: mode
+        )
+        job.visitedRemoteDirs.insert(entry.path)
+
+        guard let reqID = sendFsDict(
+            ["op": "list_dir", "path": entry.path, "show_hidden": true],
+            tag: "folder_dl_list"
+        ) else {
+            try? FileManager.default.removeItem(at: stageContainer)
+            if case .promisedDragOut = mode {
+                DragOutTransferCoordinator.shared.markTransferFailed(blobID: jobID)
+            }
+            return
+        }
+
+        job.pendingListReqIDs.insert(reqID)
+        folderDownloads[jobID] = job
+        folderListTargetByReqID[reqID] = (jobID: jobID, localDir: stagingRoot)
+
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 1,
+            filename: cleanFolderName,
+            remotePath: entry.path,
+            localDestPath: initialDestDisplay,
+            totalBytes: 0,
+            transferredBytes: 0,
+            state: 1,
+            error: "",
+            linkMode: linkBadgeText,
+            isDirectory: true,
+            subtitle: "正在扫描目录…"
+        ))
+    }
+
+    private func handleFolderDownloadListResponse(
+        reqID: UInt64,
+        jobID: String,
+        localDir: URL,
+        evt: ControlEventMessage
+    ) {
+        guard var job = folderDownloads[jobID], !job.isCancelled, job.failedError == nil else {
+            return
+        }
+        job.pendingListReqIDs.remove(reqID)
+
+        guard evt.ok == true, let listPayload = evt.result_json else {
+            folderDownloads[jobID] = job
+            failFolderDownloadJob(jobID, error: evt.error ?? "读取远程文件夹失败")
+            return
+        }
+
+        if let canonicalDirPath = listPayload.path, !canonicalDirPath.isEmpty {
+            job.visitedRemoteDirs.insert(canonicalDirPath)
+        }
+
+        let fm = FileManager.default
+        for child in listPayload.entries ?? [] {
+            if child.name == "." || child.name == ".." || child.name.isEmpty {
+                continue
+            }
+            let cleanChildName = Self.sanitizeLocalComponent(child.name, fallback: child.is_dir ? "Folder" : "file.bin")
+            let childLocalURL = localDir.appendingPathComponent(cleanChildName, isDirectory: child.is_dir)
+
+            if child.is_dir {
+                // Skip directory symlinks to prevent cycle recursion or escaping outside the folder.
+                if child.is_symlink {
+                    continue
+                }
+                guard job.visitedRemoteDirs.insert(child.path).inserted else {
+                    continue
+                }
+                try? fm.createDirectory(at: childLocalURL, withIntermediateDirectories: true)
+                if let subReqID = sendFsDict(
+                    ["op": "list_dir", "path": child.path, "show_hidden": true],
+                    tag: "folder_dl_list"
+                ) {
+                    job.pendingListReqIDs.insert(subReqID)
+                    folderListTargetByReqID[subReqID] = (jobID: jobID, localDir: childLocalURL)
+                }
+            } else {
+                job.totalDiscoveredFiles += 1
+                job.totalDiscoveredBytes += child.size
+                job.queuedFiles.append(QueuedDownloadFile(
+                    remotePath: child.path,
+                    localURL: childLocalURL,
+                    size: child.size
+                ))
+            }
+        }
+
+        folderDownloads[jobID] = job
+        pumpFolderDownloadQueue(jobID)
+        updateFolderDownloadProgressUI(jobID)
+        checkFolderDownloadCompletion(jobID)
+    }
+
+    private func pumpFolderDownloadQueue(_ jobID: String) {
+        guard let bridge, isSessionConnected, var job = folderDownloads[jobID] else { return }
+        guard !job.isCancelled, job.failedError == nil else { return }
+
+        while job.activeChildTransfers.count < Self.maxConcurrentFolderStreams && !job.queuedFiles.isEmpty {
+            let next = job.queuedFiles.removeFirst()
+            let childTID = "\(jobID)-f\(job.nextChildSeq)"
+            job.nextChildSeq += 1
+            let reqID = nextReqID
+            nextReqID += 1
+
+            job.activeChildTransfers[childTID] = (size: next.size, transferred: 0)
+            folderJobByChildDownloadTID[childTID] = jobID
+            folderDownloadChildByReqID[reqID] = childTID
+
+            _ = bridge.downloadFile(
+                reqID: reqID,
+                transferID: childTID,
+                remotePath: next.remotePath,
+                localDestPath: next.localURL.path,
+                offset: 0
+            )
+        }
+        folderDownloads[jobID] = job
+    }
+
+    private func updateFolderDownloadProgressUI(_ jobID: String) {
+        guard let job = folderDownloads[jobID], !job.isCancelled, job.failedError == nil else { return }
+        let inFlight = job.activeChildTransfers.values.reduce(UInt64(0)) { $0 + $1.transferred }
+        let currentBytes = job.completedBytes + inFlight
+        let totalBytes = max(job.totalDiscoveredBytes, currentBytes)
+        let existingDest = transfers.first(where: { $0.id == jobID })?.localDestPath ?? ""
+        let scanSuffix = job.pendingListReqIDs.isEmpty ? "" : "+"
+        let subtitle = job.totalDiscoveredFiles == 0 && !job.pendingListReqIDs.isEmpty
+            ? "正在扫描目录…"
+            : "\(job.completedFiles) / \(job.totalDiscoveredFiles)\(scanSuffix) 个文件"
+
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 1,
+            filename: job.folderName,
+            remotePath: job.remoteRootPath,
+            localDestPath: existingDest,
+            totalBytes: totalBytes,
+            transferredBytes: currentBytes,
+            state: 2,
+            error: "",
+            linkMode: linkBadgeText,
+            isDirectory: true,
+            subtitle: subtitle
+        ))
+
+        if case .promisedDragOut = job.mode {
+            DragOutTransferCoordinator.shared.updateTransferProgress(
+                blobID: jobID,
+                filename: job.folderName,
+                receivedBytes: currentBytes,
+                totalBytes: totalBytes
+            )
+        }
+    }
+
+    private func checkFolderDownloadCompletion(_ jobID: String) {
+        guard let job = folderDownloads[jobID] else { return }
+        guard !job.isCancelled,
+              job.failedError == nil,
+              job.pendingListReqIDs.isEmpty,
+              job.queuedFiles.isEmpty,
+              job.activeChildTransfers.isEmpty else {
+            return
+        }
+
+        folderDownloads.removeValue(forKey: jobID)
+        let summaryText = job.completedFiles == 0 ? "空文件夹" : "共 \(job.completedFiles) 个文件"
+
+        switch job.mode {
+        case .directDestination(let parentDir, let preferredName):
+            let fm = FileManager.default
+            try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let finalURL = DragOutTransferCoordinator.uniqueDestinationURL(
+                in: parentDir,
+                preferredName: preferredName,
+                isDirectory: true
+            )
+            do {
+                try fm.moveItem(at: job.stagingRootDir, to: finalURL)
+            } catch {
+                try? fm.copyItem(at: job.stagingRootDir, to: finalURL)
+                try? fm.removeItem(at: job.stagingRootDir)
+            }
+            try? fm.removeItem(at: job.stageContainerDir)
+
+            upsertTransfer(FsTransferItem(
+                id: jobID,
+                direction: 1,
+                filename: job.folderName,
+                remotePath: job.remoteRootPath,
+                localDestPath: finalURL.path,
+                totalBytes: job.completedBytes,
+                transferredBytes: job.completedBytes,
+                state: 0,
+                error: "",
+                linkMode: linkBadgeText,
+                isDirectory: true,
+                subtitle: summaryText
+            ))
+
+        case .promisedDragOut:
+            let existingDest = transfers.first(where: { $0.id == jobID })?.localDestPath ?? ""
+            upsertTransfer(FsTransferItem(
+                id: jobID,
+                direction: 1,
+                filename: job.folderName,
+                remotePath: job.remoteRootPath,
+                localDestPath: existingDest,
+                totalBytes: job.completedBytes,
+                transferredBytes: job.completedBytes,
+                state: 0,
+                error: "",
+                linkMode: linkBadgeText,
+                isDirectory: true,
+                subtitle: summaryText
+            ))
+            _ = DragOutTransferCoordinator.shared.markTransferCompleted(
+                blobID: jobID,
+                inboxURL: job.stagingRootDir,
+                totalBytes: job.completedBytes
+            )
+            try? FileManager.default.removeItem(at: job.stageContainerDir)
+        }
+    }
+
+    private func failFolderDownloadJob(_ jobID: String, error: String) {
+        guard var job = folderDownloads[jobID], !job.isCancelled else { return }
+        job.failedError = error
+        let activeChildren = Array(job.activeChildTransfers.keys)
+        folderDownloads.removeValue(forKey: jobID)
+
+        for childTID in activeChildren {
+            folderJobByChildDownloadTID.removeValue(forKey: childTID)
+            bridge?.cancelFileTransfer(childTID)
+        }
+        try? FileManager.default.removeItem(at: job.stageContainerDir)
+
+        if case .promisedDragOut = job.mode {
+            DragOutTransferCoordinator.shared.markTransferFailed(blobID: jobID)
+        }
+
+        let existingDest = transfers.first(where: { $0.id == jobID })?.localDestPath ?? ""
+        upsertTransfer(FsTransferItem(
+            id: jobID,
+            direction: 1,
+            filename: job.folderName,
+            remotePath: job.remoteRootPath,
+            localDestPath: existingDest,
+            totalBytes: max(job.totalDiscoveredBytes, job.completedBytes),
+            transferredBytes: job.completedBytes,
+            state: 3,
+            error: error,
+            linkMode: linkBadgeText,
+            isDirectory: true
+        ))
+    }
+
+    private func updateCompletedLocalDest(tid: String, finalPath: String) {
+        downloadDestByID[tid] = finalPath
+        if let idx = transfers.firstIndex(where: { $0.id == tid }) {
+            transfers[idx].localDestPath = finalPath
+        }
+    }
+
+    func cancelTransfer(_ tid: String, initiatedByCoordinator: Bool = false) {
+        if var folderDL = folderDownloads.removeValue(forKey: tid) {
+            folderDL.isCancelled = true
+            for childTID in folderDL.activeChildTransfers.keys {
+                folderJobByChildDownloadTID.removeValue(forKey: childTID)
+                bridge?.cancelFileTransfer(childTID)
+            }
+            try? FileManager.default.removeItem(at: folderDL.stageContainerDir)
+            if case .promisedDragOut = folderDL.mode, !initiatedByCoordinator {
+                DragOutTransferCoordinator.shared.cancelExternalTransferSilently(blobID: tid)
+            }
+            if let idx = transfers.firstIndex(where: { $0.id == tid }) {
+                transfers[idx].state = 4
+                transfers[idx].subtitle = ""
+            }
+            return
+        }
+
+        if var folderUP = folderUploads.removeValue(forKey: tid) {
+            folderUP.isCancelled = true
+            for childTID in folderUP.activeChildTransfers.keys {
+                folderUploadByChildTID.removeValue(forKey: childTID)
+                bridge?.cancelFileTransfer(childTID)
+            }
+            if let idx = transfers.firstIndex(where: { $0.id == tid }) {
+                transfers[idx].state = 4
+                transfers[idx].subtitle = ""
+            }
+            return
+        }
+
+        if let stagedFile = promisedFileStagingByID.removeValue(forKey: tid) {
+            try? FileManager.default.removeItem(at: stagedFile.deletingLastPathComponent())
+            if !initiatedByCoordinator {
+                DragOutTransferCoordinator.shared.cancelExternalTransferSilently(blobID: tid)
+            }
+        }
+
         bridge?.cancelFileTransfer(tid)
+        if let idx = transfers.firstIndex(where: { $0.id == tid }),
+           transfers[idx].state == 1 || transfers[idx].state == 2 {
+            transfers[idx].state = 4
+        }
+    }
+
+    private func failAllActiveTransfersOnDisconnect() {
+        let activeFolderDLIDs = Array(folderDownloads.keys)
+        for jobID in activeFolderDLIDs {
+            failFolderDownloadJob(jobID, error: "连接已断开")
+        }
+        let activeFolderUPIDs = Array(folderUploads.keys)
+        for jobID in activeFolderUPIDs {
+            failFolderUploadJob(jobID, error: "连接已断开")
+        }
+        let promisedFiles = promisedFileStagingByID
+        promisedFileStagingByID.removeAll()
+        for (tid, stagedURL) in promisedFiles {
+            try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
+            DragOutTransferCoordinator.shared.markTransferFailed(blobID: tid)
+            if let idx = transfers.firstIndex(where: { $0.id == tid }) {
+                transfers[idx].state = 3
+                transfers[idx].error = "连接已断开"
+            }
+        }
     }
 
     // MARK: - Terminal Actions
@@ -529,9 +1431,76 @@ final class RemoteToolsStore: ObservableObject {
     func handleControlEvent(_ evt: ControlEventMessage) {
         switch evt.type {
         case "fs_response":
-            isLoadingDir = false
             let reqID = evt.req_id ?? 0
             let tag = pendingOps.removeValue(forKey: reqID)
+
+            // 1. Recursive folder download `list_dir` response
+            if let folderTarget = folderListTargetByReqID.removeValue(forKey: reqID) {
+                handleFolderDownloadListResponse(
+                    reqID: reqID,
+                    jobID: folderTarget.jobID,
+                    localDir: folderTarget.localDir,
+                    evt: evt
+                )
+                return
+            }
+
+            // 2. Recursive folder download child `download` ack / error response
+            if let childTID = folderDownloadChildByReqID.removeValue(forKey: reqID) {
+                if evt.ok != true, let jobID = folderJobByChildDownloadTID[childTID] {
+                    let errMsg = evt.error ?? "文件下载失败"
+                    if errMsg.contains("not a regular file"), var job = folderDownloads[jobID] {
+                        // Skip special non-regular entries (FIFOs / sockets / broken symlinks) inside folders cleanly.
+                        let skippedSize = job.activeChildTransfers.removeValue(forKey: childTID)?.size ?? 0
+                        folderJobByChildDownloadTID.removeValue(forKey: childTID)
+                        job.totalDiscoveredFiles = max(0, job.totalDiscoveredFiles - 1)
+                        job.totalDiscoveredBytes = job.totalDiscoveredBytes >= skippedSize
+                            ? (job.totalDiscoveredBytes - skippedSize)
+                            : 0
+                        folderDownloads[jobID] = job
+                        pumpFolderDownloadQueue(jobID)
+                        updateFolderDownloadProgressUI(jobID)
+                        checkFolderDownloadCompletion(jobID)
+                    } else {
+                        failFolderDownloadJob(jobID, error: errMsg)
+                    }
+                }
+                return
+            }
+
+            // 3. Recursive folder upload `mkdir` response
+            if let uploadJobID = folderUploadByMkdirReqID.removeValue(forKey: reqID) {
+                if var job = folderUploads[uploadJobID] {
+                    job.pendingMkdirReqIDs.remove(reqID)
+                    folderUploads[uploadJobID] = job
+                    if evt.ok != true {
+                        failFolderUploadJob(uploadJobID, error: evt.error ?? "创建远程文件夹失败")
+                    } else {
+                        checkFolderUploadCompletion(uploadJobID)
+                    }
+                }
+                return
+            }
+
+            // 4. Single-file `download` ack / error response
+            if let singleTID = singleDownloadTIDByReqID.removeValue(forKey: reqID) {
+                if evt.ok != true {
+                    let errMsg = evt.error ?? "下载请求失败"
+                    if let stagedURL = promisedFileStagingByID.removeValue(forKey: singleTID) {
+                        try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
+                        DragOutTransferCoordinator.shared.markTransferFailed(blobID: singleTID)
+                    }
+                    if let idx = transfers.firstIndex(where: { $0.id == singleTID }) {
+                        transfers[idx].state = 3
+                        transfers[idx].error = errMsg
+                    }
+                }
+                return
+            }
+
+            if tag == "list_dir" || tag == "list_dir_record" {
+                isLoadingDir = false
+            }
             if evt.ok != true {
                 fsError = evt.error ?? "操作失败"
                 return
@@ -580,23 +1549,83 @@ final class RemoteToolsStore: ObservableObject {
 
         case "fs_transfer_progress":
             guard let tid = evt.transfer_id else { return }
+
+            // 1. Child download stream belonging to a recursive folder download
+            if let jobID = folderJobByChildDownloadTID[tid] {
+                handleFolderDownloadChildProgress(jobID: jobID, childTID: tid, evt: evt)
+                return
+            }
+
+            // 2. Child upload stream belonging to a recursive folder upload
+            if let jobID = folderUploadByChildTID[tid] {
+                handleFolderUploadChildProgress(jobID: jobID, childTID: tid, evt: evt)
+                return
+            }
+
+            let state = evt.state ?? 2
+            let total = evt.total_bytes ?? 0
+            let transferred = evt.transferred_bytes ?? 0
             let existingDest = downloadDestByID[tid] ?? transfers.first(where: { $0.id == tid })?.localDestPath ?? ""
-            let finalDest = (evt.direction == 1 && evt.state == 0 && !(evt.remote_path ?? "").isEmpty)
-                ? (evt.remote_path ?? existingDest)
-                : existingDest
+            let isPromisedSingle = promisedFileStagingByID[tid] != nil
+            let finalDest: String
+            if isPromisedSingle {
+                finalDest = existingDest
+            } else if evt.direction == 1 && state == 0 && !(evt.remote_path ?? "").isEmpty {
+                finalDest = evt.remote_path ?? existingDest
+            } else {
+                finalDest = existingDest
+            }
+
             upsertTransfer(FsTransferItem(
                 id: tid,
                 direction: evt.direction ?? 0,
                 filename: evt.filename ?? "file",
                 remotePath: evt.remote_path ?? "",
                 localDestPath: finalDest,
-                totalBytes: evt.total_bytes ?? 0,
-                transferredBytes: evt.transferred_bytes ?? 0,
-                state: evt.state ?? 2,
+                totalBytes: total,
+                transferredBytes: transferred,
+                state: state,
                 error: evt.error ?? "",
                 linkMode: evt.link_mode ?? linkBadgeText
             ))
-            if evt.state == 0 && evt.direction == 0 && fileWindow?.isVisible == true {
+
+            if let stagedURL = promisedFileStagingByID[tid] {
+                switch state {
+                case 1, 2:
+                    DragOutTransferCoordinator.shared.updateTransferProgress(
+                        blobID: tid,
+                        filename: evt.filename ?? stagedURL.lastPathComponent,
+                        receivedBytes: transferred,
+                        totalBytes: total
+                    )
+                case 0:
+                    promisedFileStagingByID.removeValue(forKey: tid)
+                    let inboxURL: URL
+                    if let reported = evt.remote_path, !reported.isEmpty,
+                       FileManager.default.fileExists(atPath: reported) {
+                        inboxURL = URL(fileURLWithPath: reported)
+                    } else {
+                        inboxURL = stagedURL
+                    }
+                    _ = DragOutTransferCoordinator.shared.markTransferCompleted(
+                        blobID: tid,
+                        inboxURL: inboxURL,
+                        totalBytes: max(total, transferred)
+                    )
+                case 3:
+                    promisedFileStagingByID.removeValue(forKey: tid)
+                    try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
+                    DragOutTransferCoordinator.shared.markTransferFailed(blobID: tid)
+                case 4:
+                    promisedFileStagingByID.removeValue(forKey: tid)
+                    try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
+                    DragOutTransferCoordinator.shared.cancelExternalTransferSilently(blobID: tid)
+                default:
+                    break
+                }
+            }
+
+            if state == 0 && evt.direction == 0 && fileWindow?.isVisible == true {
                 listDir(currentPath, recordHistory: false)
             }
 
@@ -631,17 +1660,104 @@ final class RemoteToolsStore: ObservableObject {
         }
     }
 
-    private func sendFsDict(_ dict: [String: Any], tag: String) {
-        guard let bridge else { return }
+    private func handleFolderDownloadChildProgress(jobID: String, childTID: String, evt: ControlEventMessage) {
+        guard var job = folderDownloads[jobID], !job.isCancelled, job.failedError == nil else {
+            folderJobByChildDownloadTID.removeValue(forKey: childTID)
+            return
+        }
+        let state = evt.state ?? 2
+        let transferred = evt.transferred_bytes ?? 0
+        let total = evt.total_bytes ?? (job.activeChildTransfers[childTID]?.size ?? 0)
+
+        switch state {
+        case 1, 2:
+            let prevSize = job.activeChildTransfers[childTID]?.size ?? total
+            if total > prevSize {
+                job.totalDiscoveredBytes += (total - prevSize)
+            }
+            job.activeChildTransfers[childTID] = (size: max(prevSize, total), transferred: transferred)
+            folderDownloads[jobID] = job
+            updateFolderDownloadProgressUI(jobID)
+
+        case 0:
+            let recordedSize = job.activeChildTransfers.removeValue(forKey: childTID)?.size ?? total
+            folderJobByChildDownloadTID.removeValue(forKey: childTID)
+            let finalFileBytes = max(total, transferred)
+            if finalFileBytes > recordedSize {
+                job.totalDiscoveredBytes += (finalFileBytes - recordedSize)
+            }
+            job.completedFiles += 1
+            job.completedBytes += finalFileBytes
+            folderDownloads[jobID] = job
+            pumpFolderDownloadQueue(jobID)
+            updateFolderDownloadProgressUI(jobID)
+            checkFolderDownloadCompletion(jobID)
+
+        case 3:
+            folderJobByChildDownloadTID.removeValue(forKey: childTID)
+            failFolderDownloadJob(jobID, error: evt.error ?? "文件夹内文件下载失败")
+
+        case 4:
+            folderJobByChildDownloadTID.removeValue(forKey: childTID)
+
+        default:
+            break
+        }
+    }
+
+    private func handleFolderUploadChildProgress(jobID: String, childTID: String, evt: ControlEventMessage) {
+        guard var job = folderUploads[jobID], !job.isCancelled, job.failedError == nil else {
+            folderUploadByChildTID.removeValue(forKey: childTID)
+            return
+        }
+        let state = evt.state ?? 2
+        let transferred = evt.transferred_bytes ?? 0
+        let total = evt.total_bytes ?? (job.activeChildTransfers[childTID]?.size ?? 0)
+
+        switch state {
+        case 1, 2:
+            let prevSize = job.activeChildTransfers[childTID]?.size ?? total
+            job.activeChildTransfers[childTID] = (size: max(prevSize, total), transferred: transferred)
+            folderUploads[jobID] = job
+            updateFolderUploadProgressUI(jobID)
+
+        case 0:
+            _ = job.activeChildTransfers.removeValue(forKey: childTID)
+            folderUploadByChildTID.removeValue(forKey: childTID)
+            job.completedFiles += 1
+            job.completedBytes += max(total, transferred)
+            folderUploads[jobID] = job
+            pumpFolderUploadQueue(jobID)
+            updateFolderUploadProgressUI(jobID)
+            checkFolderUploadCompletion(jobID)
+
+        case 3:
+            folderUploadByChildTID.removeValue(forKey: childTID)
+            failFolderUploadJob(jobID, error: evt.error ?? "文件夹内文件上传失败")
+
+        case 4:
+            folderUploadByChildTID.removeValue(forKey: childTID)
+
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    private func sendFsDict(_ dict: [String: Any], tag: String) -> UInt64? {
+        guard let bridge else { return nil }
         let reqID = nextReqID
         nextReqID += 1
         var payload = dict
         payload["req_id"] = reqID
         pendingOps[reqID] = tag
         if let data = try? JSONSerialization.data(withJSONObject: payload),
-           let json = String(data: data, encoding: .utf8) {
-            _ = bridge.sendFsRequestJSON(json)
+           let json = String(data: data, encoding: .utf8),
+           bridge.sendFsRequestJSON(json) {
+            return reqID
         }
+        pendingOps.removeValue(forKey: reqID)
+        return nil
     }
 
     private func upsertTransfer(_ item: FsTransferItem) {
@@ -655,21 +1771,51 @@ final class RemoteToolsStore: ObservableObject {
         }
     }
 
-    private func joinPath(_ dir: String, _ name: String) -> String {
+    func joinPath(_ dir: String, _ name: String) -> String {
         if dir.isEmpty { return name }
         if dir.hasSuffix(pathSeparator) { return dir + name }
         return dir + pathSeparator + name
+    }
+
+    private func parentOfRemotePath(_ fullPath: String) -> String {
+        if pathSeparator == "\\" {
+            let trimmed = fullPath.trimmingCharacters(in: CharacterSet(charactersIn: "\\"))
+            if let range = trimmed.range(of: "\\", options: .backwards) {
+                let prefix = String(trimmed[..<range.lowerBound])
+                return prefix.hasSuffix(":") ? "\(prefix)\\" : prefix
+            }
+            return currentPath
+        }
+        return (fullPath as NSString).deletingLastPathComponent
+    }
+
+    nonisolated static func sanitizeLocalComponent(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else { return fallback }
+        var cleaned = trimmed
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            cleaned = fallback
+        }
+        return cleaned
     }
 }
 
 // MARK: - Finder-Grade Remote File Manager Window
 
+enum RemoteFileSortField: String {
+    case name
+    case size
+    case modified
+}
+
 struct RemoteFileManagerView: View {
     @ObservedObject var store: RemoteToolsStore
     @State private var selection = Set<FsEntryModel.ID>()
-    @State private var sortOrder: [KeyPathComparator<FsEntryModel>] = [
-        .init(\.name, order: .forward)
-    ]
+    @State private var sortField: RemoteFileSortField = .name
+    @State private var sortAscending: Bool = true
     @State private var isEditingPath = false
     @State private var pathDraft = ""
     @State private var showNewFolderAlert = false
@@ -682,13 +1828,31 @@ struct RemoteFileManagerView: View {
 
     private var sortedEntries: [FsEntryModel] {
         let base = store.filteredEntries
-        let dirs = base.filter { $0.is_dir }.sorted(using: sortOrder)
-        let files = base.filter { !$0.is_dir }.sorted(using: sortOrder)
+        let cmp: (FsEntryModel, FsEntryModel) -> Bool = { a, b in
+            let asc: Bool
+            switch sortField {
+            case .name:
+                let res = a.name.localizedStandardCompare(b.name)
+                if res == .orderedSame { return a.path < b.path }
+                asc = (res == .orderedAscending)
+            case .size:
+                if a.size == b.size {
+                    asc = a.name.localizedStandardCompare(b.name) == .orderedAscending
+                } else {
+                    asc = a.size < b.size
+                }
+            case .modified:
+                if a.modified_ms == b.modified_ms {
+                    asc = a.name.localizedStandardCompare(b.name) == .orderedAscending
+                } else {
+                    asc = a.modified_ms < b.modified_ms
+                }
+            }
+            return sortAscending ? asc : !asc
+        }
+        let dirs = base.filter(\.is_dir).sorted(by: cmp)
+        let files = base.filter { !$0.is_dir }.sorted(by: cmp)
         return dirs + files
-    }
-
-    private var selectedEntries: [FsEntryModel] {
-        sortedEntries.filter { selection.contains($0.id) }
     }
 
     var body: some View {
@@ -800,23 +1964,45 @@ struct RemoteFileManagerView: View {
                     ContentUnavailableView {
                         Label("此文件夹为空", systemImage: "folder")
                     } description: {
-                        Text("拖拽本地文件到此处即可上传，或点击下方按钮选择文件。")
+                        Text("拖拽本地文件或文件夹到此处即可上传，或点击下方按钮选择。")
                     } actions: {
-                        Button("上传文件") { pickAndUploadFiles() }
+                        Button("上传文件 / 文件夹") { pickAndUploadFiles() }
                             .buttonStyle(.borderedProminent)
                     }
                 } else {
-                    fileTableView
+                    RemoteFileTableView(
+                        store: store,
+                        entries: sortedEntries,
+                        selection: $selection,
+                        sortField: $sortField,
+                        sortAscending: $sortAscending,
+                        onRequestNewFolder: {
+                            newFolderName = ""
+                            showNewFolderAlert = true
+                        },
+                        onRequestUploadPicker: {
+                            pickAndUploadFiles()
+                        },
+                        onRequestRename: { target in
+                            renameTarget = target
+                            renameText = target.name
+                        },
+                        onRequestDelete: { targets in
+                            deleteTargets = targets
+                        }
+                    )
+                    .opacity(store.isLoadingDir ? 0.55 : 1.0)
                 }
             }
             .overlay {
-                if isDropTargeted {
+                if isDropTargeted && !store.isInternalRowDragActive {
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
                         .padding(6)
                 }
             }
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                guard !store.isInternalRowDragActive else { return false }
                 handleDroppedProviders(providers, destDir: store.currentPath)
                 return true
             }
@@ -829,7 +2015,7 @@ struct RemoteFileManagerView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("拖拽本地文件可上传 · 右键更多操作")
+                Text("支持双向拖拽文件与文件夹 · 右键更多操作")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }
@@ -946,104 +2132,11 @@ struct RemoteFileManagerView: View {
         .padding(.vertical, 8)
     }
 
-    @ViewBuilder
-    private var fileTableView: some View {
-        Table(sortedEntries, selection: $selection, sortOrder: $sortOrder) {
-            TableColumn("名称", value: \.name) { entry in
-                fileNameCell(entry)
-            }
-            .width(min: 220, ideal: 360)
-
-            TableColumn("大小", value: \.size) { entry in
-                Text(entry.is_dir ? "--" : ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file))
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            .width(min: 70, ideal: 95, max: 130)
-
-            TableColumn("修改时间", value: \.modified_ms) { entry in
-                Text(formatModifiedDate(entry.modified_ms))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-            .width(min: 120, ideal: 155, max: 190)
-        }
-        .opacity(store.isLoadingDir ? 0.55 : 1.0)
-        .contextMenu(forSelectionType: FsEntryModel.ID.self) { ids in
-            fileContextMenu(for: ids)
-        } primaryAction: { ids in
-            guard let firstID = ids.first,
-                  let entry = sortedEntries.first(where: { $0.id == firstID }) else { return }
-            if entry.is_dir {
-                store.navigate(to: entry.path)
-            } else {
-                store.previewEntry(entry)
-            }
-        }
-    }
-
-    private func fileNameCell(_ entry: FsEntryModel) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: entry.is_dir ? "folder.fill" : "doc.fill")
-                .foregroundStyle(entry.is_dir ? Color.blue : Color.secondary)
-            Text(entry.name)
-                .lineLimit(1)
-        }
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            let target = entry.is_dir ? entry.path : store.currentPath
-            handleDroppedProviders(providers, destDir: target)
-            return true
-        }
-    }
-
-    @ViewBuilder
-    private func fileContextMenu(for ids: Set<FsEntryModel.ID>) -> some View {
-        let items = sortedEntries.filter { ids.contains($0.id) }
-        if items.count == 1, let single = items.first {
-            if single.is_dir {
-                Button("打开文件夹") { store.navigate(to: single.path) }
-                Button("在此打开终端") { store.presentTerminal(cwd: single.path) }
-            } else {
-                Button("快速预览") { store.previewEntry(single) }
-                Button("下载到…") { store.downloadEntryWithSavePanel(single) }
-                Button("下载到「下载」文件夹") { store.downloadEntriesToDownloadsFolder([single]) }
-            }
-            Divider()
-            Button("重命名") {
-                renameTarget = single
-                renameText = single.name
-            }
-            Button("复制远端路径") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(single.path, forType: .string)
-            }
-            Divider()
-            Button("永久删除", role: .destructive) { deleteTargets = [single] }
-        } else if !items.isEmpty {
-            let filesOnly = items.filter { !$0.is_dir }
-            if !filesOnly.isEmpty {
-                Button("批量下载 \(filesOnly.count) 个文件到「下载」文件夹") {
-                    store.downloadEntriesToDownloadsFolder(filesOnly)
-                }
-            }
-            Divider()
-            Button("永久删除所选 \(items.count) 项", role: .destructive) {
-                deleteTargets = items
-            }
-        } else {
-            Button("上传文件到此目录") { pickAndUploadFiles() }
-            Button("新建文件夹") {
-                newFolderName = ""
-                showNewFolderAlert = true
-            }
-            Button("在此打开终端") { store.presentTerminal(cwd: store.currentPath) }
-        }
-    }
-
     private func pickAndUploadFiles() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
         if panel.runModal() == .OK {
             store.uploadLocalURLs(panel.urls)
         }
@@ -1052,19 +2145,23 @@ struct RemoteFileManagerView: View {
     private func handleDroppedProviders(_ providers: [NSItemProvider], destDir: String) {
         for provider in providers {
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                let resolvedURL: URL?
+                if let url = item as? URL {
+                    resolvedURL = url
+                } else if let nsURL = item as? NSURL {
+                    resolvedURL = nsURL as URL
+                } else if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else {
+                    resolvedURL = nil
+                }
+                if let url = resolvedURL {
                     Task { @MainActor in
                         store.uploadLocalURLs([url], destDir: destDir)
                     }
                 }
             }
         }
-    }
-
-    private func formatModifiedDate(_ ms: UInt64) -> String {
-        guard ms > 0 else { return "--" }
-        let d = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
-        return d.formatted(date: .abbreviated, time: .shortened)
     }
 
     private func iconForRootKind(_ kind: String) -> String {
@@ -1078,6 +2175,527 @@ struct RemoteFileManagerView: View {
         }
     }
 }
+
+// MARK: - AppKit NSTableView with Native File & Folder Drag-Out / Drop-In
+
+final class DraggableRemoteTableView: NSTableView {
+    var menuProvider: ((Int) -> NSMenu?)?
+    var keyActionHandler: ((NSEvent) -> Bool)?
+
+    override func canDragRows(with rowIndexes: IndexSet, at mouseDownPoint: NSPoint) -> Bool {
+        !rowIndexes.isEmpty
+    }
+
+    override func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let pt = convert(event.locationInWindow, from: nil)
+        let r = row(at: pt)
+        if r >= 0 && !selectedRowIndexes.contains(r) {
+            selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
+        }
+        return menuProvider?(r)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if keyActionHandler?(event) == true {
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+struct RemoteFileTableView: NSViewRepresentable {
+    private static let colName = NSUserInterfaceItemIdentifier("name")
+    private static let colSize = NSUserInterfaceItemIdentifier("size")
+    private static let colModified = NSUserInterfaceItemIdentifier("modified")
+
+    @ObservedObject var store: RemoteToolsStore
+    let entries: [FsEntryModel]
+    @Binding var selection: Set<FsEntryModel.ID>
+    @Binding var sortField: RemoteFileSortField
+    @Binding var sortAscending: Bool
+    var onRequestNewFolder: () -> Void
+    var onRequestUploadPicker: () -> Void
+    var onRequestRename: (FsEntryModel) -> Void
+    var onRequestDelete: ([FsEntryModel]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+
+        let tv = DraggableRemoteTableView()
+        tv.style = .inset
+        tv.usesAlternatingRowBackgroundColors = true
+        tv.rowHeight = 26
+        tv.allowsMultipleSelection = true
+        tv.allowsEmptySelection = true
+        tv.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tv.verticalMotionCanBeginDrag = true
+        tv.setDraggingSourceOperationMask(.copy, forLocal: false)
+        tv.setDraggingSourceOperationMask([], forLocal: true)
+        tv.registerForDraggedTypes([.fileURL])
+
+        let nameCol = NSTableColumn(identifier: Self.colName)
+        nameCol.title = "名称"
+        nameCol.minWidth = 220
+        nameCol.width = 430
+        nameCol.resizingMask = .autoresizingMask
+        nameCol.sortDescriptorPrototype = NSSortDescriptor(key: RemoteFileSortField.name.rawValue, ascending: true)
+
+        let sizeCol = NSTableColumn(identifier: Self.colSize)
+        sizeCol.title = "大小"
+        sizeCol.minWidth = 75
+        sizeCol.width = 100
+        sizeCol.maxWidth = 140
+        sizeCol.resizingMask = .userResizingMask
+        sizeCol.sortDescriptorPrototype = NSSortDescriptor(key: RemoteFileSortField.size.rawValue, ascending: true)
+
+        let modCol = NSTableColumn(identifier: Self.colModified)
+        modCol.title = "修改时间"
+        modCol.minWidth = 130
+        modCol.width = 165
+        modCol.maxWidth = 210
+        modCol.resizingMask = .userResizingMask
+        modCol.sortDescriptorPrototype = NSSortDescriptor(key: RemoteFileSortField.modified.rawValue, ascending: true)
+
+        tv.addTableColumn(nameCol)
+        tv.addTableColumn(sizeCol)
+        tv.addTableColumn(modCol)
+        tv.sortDescriptors = [NSSortDescriptor(key: sortField.rawValue, ascending: sortAscending)]
+
+        let coord = context.coordinator
+        coord.tableView = tv
+        tv.delegate = coord
+        tv.dataSource = coord
+        tv.target = coord
+        tv.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
+        tv.menuProvider = { [weak coord] row in
+            coord?.buildContextMenu(clickedRow: row)
+        }
+        tv.keyActionHandler = { [weak coord] event in
+            coord?.handleKeyDown(event) ?? false
+        }
+
+        scroll.documentView = tv
+        return scroll
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let coord = context.coordinator
+        let oldEntries = coord.entries
+        coord.parent = self
+        coord.entries = entries
+
+        guard let tv = coord.tableView else { return }
+
+        if oldEntries != entries {
+            coord.isProgrammaticSelectionUpdate = true
+            tv.reloadData()
+            coord.restoreSelection(on: tv, selectedIDs: selection)
+            coord.isProgrammaticSelectionUpdate = false
+        } else {
+            let currentIDs = coord.selectedIDs(in: tv)
+            if currentIDs != selection {
+                coord.isProgrammaticSelectionUpdate = true
+                coord.restoreSelection(on: tv, selectedIDs: selection)
+                coord.isProgrammaticSelectionUpdate = false
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        var parent: RemoteFileTableView
+        var entries: [FsEntryModel]
+        weak var tableView: DraggableRemoteTableView?
+        var isProgrammaticSelectionUpdate = false
+        private var activeMenuTargets: [FsEntryModel] = []
+
+        init(parent: RemoteFileTableView) {
+            self.parent = parent
+            self.entries = parent.entries
+            super.init()
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            entries.count
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            guard row >= 0, row < entries.count, let colID = tableColumn?.identifier else { return nil }
+            let entry = entries[row]
+
+            if colID == RemoteFileTableView.colName {
+                let id = NSUserInterfaceItemIdentifier("NameCell")
+                let cell: NSTableCellView
+                if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? NSTableCellView {
+                    cell = reused
+                } else {
+                    cell = NSTableCellView()
+                    cell.identifier = id
+                    let iv = NSImageView()
+                    iv.translatesAutoresizingMaskIntoConstraints = false
+                    iv.imageScaling = .scaleProportionallyUpOrDown
+                    let tf = NSTextField(labelWithString: "")
+                    tf.translatesAutoresizingMaskIntoConstraints = false
+                    tf.lineBreakMode = .byTruncatingMiddle
+                    tf.font = NSFont.systemFont(ofSize: 13)
+                    cell.addSubview(iv)
+                    cell.addSubview(tf)
+                    cell.imageView = iv
+                    cell.textField = tf
+                    NSLayoutConstraint.activate([
+                        iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                        iv.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                        iv.widthAnchor.constraint(equalToConstant: 16),
+                        iv.heightAnchor.constraint(equalToConstant: 16),
+                        tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 7),
+                        tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                        tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                    ])
+                }
+                cell.imageView?.image = NSImage(
+                    systemSymbolName: entry.is_dir ? "folder.fill" : "doc.fill",
+                    accessibilityDescription: nil
+                )
+                cell.imageView?.contentTintColor = entry.is_dir ? .systemBlue : .secondaryLabelColor
+                cell.textField?.stringValue = entry.name
+                return cell
+            }
+
+            if colID == RemoteFileTableView.colSize {
+                let id = NSUserInterfaceItemIdentifier("SizeCell")
+                let cell = makeTextCell(in: tableView, identifier: id, monospaced: true)
+                cell.textField?.stringValue = entry.is_dir
+                    ? "--"
+                    : ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file)
+                return cell
+            }
+
+            let id = NSUserInterfaceItemIdentifier("ModifiedCell")
+            let cell = makeTextCell(in: tableView, identifier: id, monospaced: false)
+            cell.textField?.stringValue = Self.formatModifiedDate(entry.modified_ms)
+            return cell
+        }
+
+        private func makeTextCell(
+            in tableView: NSTableView,
+            identifier: NSUserInterfaceItemIdentifier,
+            monospaced: Bool
+        ) -> NSTableCellView {
+            if let reused = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView {
+                return reused
+            }
+            let cell = NSTableCellView()
+            cell.identifier = identifier
+            let tf = NSTextField(labelWithString: "")
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            tf.lineBreakMode = .byTruncatingTail
+            tf.textColor = .secondaryLabelColor
+            tf.font = monospaced
+                ? NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+                : NSFont.systemFont(ofSize: 11.5)
+            cell.addSubview(tf)
+            cell.textField = tf
+            NSLayoutConstraint.activate([
+                tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+            return cell
+        }
+
+        // MARK: Sorting & Selection
+
+        func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+            guard let primary = tableView.sortDescriptors.first,
+                  let key = primary.key,
+                  let field = RemoteFileSortField(rawValue: key) else { return }
+            let asc = primary.ascending
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.parent.sortField = field
+                self.parent.sortAscending = asc
+            }
+        }
+
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !isProgrammaticSelectionUpdate, let tv = tableView else { return }
+            let newIDs = selectedIDs(in: tv)
+            if parent.selection != newIDs {
+                parent.selection = newIDs
+            }
+        }
+
+        func selectedIDs(in tv: NSTableView) -> Set<FsEntryModel.ID> {
+            var out = Set<FsEntryModel.ID>()
+            for idx in tv.selectedRowIndexes where idx >= 0 && idx < entries.count {
+                out.insert(entries[idx].id)
+            }
+            return out
+        }
+
+        func restoreSelection(on tv: NSTableView, selectedIDs: Set<FsEntryModel.ID>) {
+            var indexSet = IndexSet()
+            for (i, entry) in entries.enumerated() where selectedIDs.contains(entry.id) {
+                indexSet.insert(i)
+            }
+            if tv.selectedRowIndexes != indexSet {
+                tv.selectRowIndexes(indexSet, byExtendingSelection: false)
+            }
+        }
+
+        // MARK: Native Drag-Out (Files & Folders -> Finder / Desktop)
+
+        func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+            guard row >= 0, row < entries.count else { return nil }
+            return parent.store.makeFilePromiseProvider(for: entries[row])
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            draggingSession session: NSDraggingSession,
+            willBeginAt screenPoint: NSPoint,
+            forRowIndexes rowIndexes: IndexSet
+        ) {
+            parent.store.noteTableDragSessionBegan()
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            draggingSession session: NSDraggingSession,
+            endedAt screenPoint: NSPoint,
+            operation: NSDragOperation
+        ) {
+            parent.store.noteTableDragSessionEnded()
+        }
+
+        // MARK: Native Drop-In (Local Files & Folders -> Current Dir or Folder Row)
+
+        func tableView(
+            _ tableView: NSTableView,
+            validateDrop info: any NSDraggingInfo,
+            proposedRow row: Int,
+            proposedDropOperation dropOperation: NSTableView.DropOperation
+        ) -> NSDragOperation {
+            if (info.draggingSource as? NSTableView) === tableView || parent.store.isInternalRowDragActive {
+                return []
+            }
+            guard let urls = info.draggingPasteboard.readObjects(
+                forClasses: [NSURL.self],
+                options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL], !urls.isEmpty else {
+                return []
+            }
+            if row >= 0 && row < entries.count && entries[row].is_dir {
+                tableView.setDropRow(row, dropOperation: .on)
+            } else {
+                tableView.setDropRow(-1, dropOperation: .on)
+            }
+            return .copy
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            acceptDrop info: any NSDraggingInfo,
+            row: Int,
+            dropOperation: NSTableView.DropOperation
+        ) -> Bool {
+            if (info.draggingSource as? NSTableView) === tableView || parent.store.isInternalRowDragActive {
+                return false
+            }
+            guard let urls = info.draggingPasteboard.readObjects(
+                forClasses: [NSURL.self],
+                options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL], !urls.isEmpty else {
+                return false
+            }
+            let targetDir = (row >= 0 && row < entries.count && entries[row].is_dir)
+                ? entries[row].path
+                : parent.store.currentPath
+            parent.store.uploadLocalURLs(urls, destDir: targetDir)
+            return true
+        }
+
+        // MARK: Actions, Keyboard & Context Menu
+
+        @objc func handleDoubleClick(_ sender: Any?) {
+            guard let tv = tableView else { return }
+            let r = tv.clickedRow
+            guard r >= 0, r < entries.count else { return }
+            openOrPreview(entries[r])
+        }
+
+        func handleKeyDown(_ event: NSEvent) -> Bool {
+            guard let tv = tableView else { return false }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let selected = tv.selectedRowIndexes.compactMap { $0 >= 0 && $0 < entries.count ? entries[$0] : nil }
+
+            // Space -> Quick Look preview
+            if event.keyCode == 49 && flags.isEmpty {
+                if let first = selected.first, !first.is_dir {
+                    parent.store.previewEntry(first)
+                    return true
+                }
+            }
+            // Return / Enter or Cmd+Down -> Open folder or preview file
+            if ((event.keyCode == 36 || event.keyCode == 76) && flags.isEmpty)
+                || (event.keyCode == 125 && flags == .command) {
+                if let first = selected.first {
+                    openOrPreview(first)
+                    return true
+                }
+            }
+            // Cmd+Up -> Go to parent folder
+            if event.keyCode == 126 && flags == .command {
+                parent.store.goUp()
+                return true
+            }
+            // Cmd+Backspace or Forward Delete -> Delete selected
+            if (event.keyCode == 51 && flags == .command) || event.keyCode == 117 {
+                if !selected.isEmpty {
+                    parent.onRequestDelete(selected)
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func openOrPreview(_ entry: FsEntryModel) {
+            if entry.is_dir {
+                parent.store.navigate(to: entry.path)
+            } else {
+                parent.store.previewEntry(entry)
+            }
+        }
+
+        func buildContextMenu(clickedRow: Int) -> NSMenu {
+            let menu = NSMenu()
+            guard let tv = tableView else { return menu }
+
+            let targets: [FsEntryModel]
+            if clickedRow >= 0 && clickedRow < entries.count {
+                targets = tv.selectedRowIndexes.compactMap { $0 >= 0 && $0 < entries.count ? entries[$0] : nil }
+            } else {
+                targets = []
+            }
+            activeMenuTargets = targets
+
+            if targets.count == 1, let single = targets.first {
+                if single.is_dir {
+                    addMenuItem(to: menu, title: "打开文件夹", action: #selector(ctxOpenFolder))
+                    addMenuItem(to: menu, title: "下载文件夹到…", action: #selector(ctxDownloadSingleSaveAs))
+                    addMenuItem(to: menu, title: "下载到「下载」文件夹", action: #selector(ctxDownloadToDownloads))
+                    addMenuItem(to: menu, title: "在此打开终端", action: #selector(ctxOpenTerminalAtTarget))
+                } else {
+                    addMenuItem(to: menu, title: "快速预览", action: #selector(ctxPreviewSingle))
+                    addMenuItem(to: menu, title: "下载到…", action: #selector(ctxDownloadSingleSaveAs))
+                    addMenuItem(to: menu, title: "下载到「下载」文件夹", action: #selector(ctxDownloadToDownloads))
+                }
+                menu.addItem(.separator())
+                addMenuItem(to: menu, title: "重命名", action: #selector(ctxRenameSingle))
+                addMenuItem(to: menu, title: "复制远端路径", action: #selector(ctxCopyRemotePath))
+                menu.addItem(.separator())
+                addMenuItem(to: menu, title: "永久删除", action: #selector(ctxDeleteTargets))
+            } else if targets.count > 1 {
+                addMenuItem(to: menu, title: "批量下载 \(targets.count) 项到「下载」文件夹", action: #selector(ctxDownloadToDownloads))
+                addMenuItem(to: menu, title: "批量下载 \(targets.count) 项到…", action: #selector(ctxDownloadMultipleToFolder))
+                menu.addItem(.separator())
+                addMenuItem(to: menu, title: "永久删除所选 \(targets.count) 项", action: #selector(ctxDeleteTargets))
+            } else {
+                addMenuItem(to: menu, title: "上传文件或文件夹到此目录", action: #selector(ctxUploadToCurrent))
+                addMenuItem(to: menu, title: "新建文件夹", action: #selector(ctxNewFolder))
+                addMenuItem(to: menu, title: "在此打开终端", action: #selector(ctxOpenTerminalCurrent))
+            }
+            return menu
+        }
+
+        private func addMenuItem(to menu: NSMenu, title: String, action: Selector) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+
+        @objc private func ctxOpenFolder() {
+            guard let single = activeMenuTargets.first, single.is_dir else { return }
+            parent.store.navigate(to: single.path)
+        }
+
+        @objc private func ctxPreviewSingle() {
+            guard let single = activeMenuTargets.first, !single.is_dir else { return }
+            parent.store.previewEntry(single)
+        }
+
+        @objc private func ctxDownloadSingleSaveAs() {
+            guard let single = activeMenuTargets.first else { return }
+            parent.store.downloadEntryWithSavePanel(single)
+        }
+
+        @objc private func ctxDownloadToDownloads() {
+            guard !activeMenuTargets.isEmpty else { return }
+            parent.store.downloadEntriesToDownloadsFolder(activeMenuTargets)
+        }
+
+        @objc private func ctxDownloadMultipleToFolder() {
+            guard !activeMenuTargets.isEmpty else { return }
+            parent.store.downloadEntriesWithFolderPicker(activeMenuTargets)
+        }
+
+        @objc private func ctxOpenTerminalAtTarget() {
+            guard let single = activeMenuTargets.first, single.is_dir else { return }
+            parent.store.presentTerminal(cwd: single.path)
+        }
+
+        @objc private func ctxRenameSingle() {
+            guard let single = activeMenuTargets.first else { return }
+            parent.onRequestRename(single)
+        }
+
+        @objc private func ctxCopyRemotePath() {
+            guard let single = activeMenuTargets.first else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(single.path, forType: .string)
+        }
+
+        @objc private func ctxDeleteTargets() {
+            guard !activeMenuTargets.isEmpty else { return }
+            parent.onRequestDelete(activeMenuTargets)
+        }
+
+        @objc private func ctxUploadToCurrent() {
+            parent.onRequestUploadPicker()
+        }
+
+        @objc private func ctxNewFolder() {
+            parent.onRequestNewFolder()
+        }
+
+        @objc private func ctxOpenTerminalCurrent() {
+            parent.store.presentTerminal(cwd: parent.store.currentPath)
+        }
+
+        private static func formatModifiedDate(_ ms: UInt64) -> String {
+            guard ms > 0 else { return "--" }
+            let d = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+            return d.formatted(date: .abbreviated, time: .shortened)
+        }
+    }
+}
+
+// MARK: - Transfer Queue Popover
 
 private struct TransferQueuePopover: View {
     @ObservedObject var store: RemoteToolsStore
@@ -1104,6 +2722,9 @@ private struct TransferQueuePopover: View {
                         ForEach(store.transfers) { item in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
+                                    Image(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(item.isDirectory ? Color.blue : Color.secondary)
                                     Text("\(item.direction == 0 ? "⬆" : "⬇") \(item.filename)")
                                         .font(.system(size: 12, weight: .medium))
                                         .lineLimit(1)
@@ -1119,10 +2740,23 @@ private struct TransferQueuePopover: View {
                                     }
                                 }
                                 if item.state == 1 || item.state == 2 {
-                                    let frac = item.totalBytes > 0 ? min(1.0, Double(item.transferredBytes) / Double(item.totalBytes)) : 0
-                                    ProgressView(value: frac)
+                                    if item.totalBytes > 0 {
+                                        let frac = min(1.0, Double(item.transferredBytes) / Double(item.totalBytes))
+                                        ProgressView(value: frac)
+                                    } else {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                    if !item.subtitle.isEmpty {
+                                        Text(item.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 } else {
-                                    Text(item.state == 0 ? "已完成" : item.state == 4 ? "已取消" : "失败: \(item.error)")
+                                    let baseStatus = item.state == 0
+                                        ? (item.subtitle.isEmpty ? "已完成" : "已完成 · \(item.subtitle)")
+                                        : item.state == 4 ? "已取消" : "失败: \(item.error)"
+                                    Text(baseStatus)
                                         .font(.caption2)
                                         .foregroundStyle(item.state == 3 ? .red : .secondary)
                                 }
@@ -1135,7 +2769,7 @@ private struct TransferQueuePopover: View {
             }
         }
         .padding(12)
-        .frame(width: 320)
+        .frame(width: 340)
     }
 }
 
@@ -1263,7 +2897,17 @@ struct RemoteTerminalView: View {
                 let dest = activeTab?.cwd ?? store.currentPath
                 for provider in providers {
                     provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                        let resolvedURL: URL?
+                        if let url = item as? URL {
+                            resolvedURL = url
+                        } else if let nsURL = item as? NSURL {
+                            resolvedURL = nsURL as URL
+                        } else if let data = item as? Data {
+                            resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                        } else {
+                            resolvedURL = nil
+                        }
+                        if let url = resolvedURL {
                             Task { @MainActor in
                                 store.uploadLocalURLs([url], destDir: dest)
                             }
@@ -1293,7 +2937,7 @@ struct RemoteTerminalView: View {
                     }
                 }
                 Spacer()
-                Text("UTF-8 · 拖拽文件到此上传至当前目录")
+                Text("UTF-8 · 拖拽文件或文件夹到此上传至当前目录")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }

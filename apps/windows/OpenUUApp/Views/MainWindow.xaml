@@ -49,7 +49,7 @@
                                    FontWeight="Bold"
                                    Foreground="{StaticResource TextPrimary}" />
                         <TextBlock x:Name="SidebarVersionText"
-                                   Text="v0.13.1"
+                                   Text="v0.14.0"
                                    FontSize="10"
                                    FontFamily="Consolas"
                                    Foreground="{StaticResource TextSecondary}"
@@ -1667,9 +1667,12 @@
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="156" />
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="256" />
+                                    <ColumnDefinition Width="34" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="{DynamicResource L_net_relay_label}" VerticalAlignment="Center" FontSize="12.5" />
-                                <TextBox x:Name="WanRelayBox" Grid.Column="1" FontFamily="Consolas" Style="{StaticResource RoundedTextBoxStyle}" TextChanged="WanFormField_Changed" />
+                                <TextBox x:Name="WanRelayBox" Grid.Column="1" FontFamily="Consolas" Style="{StaticResource RoundedTextBoxStyle}" Margin="0,0,6,0" TextChanged="WanFormField_Changed" />
+                                <TextBox x:Name="WanTokenBox" Grid.Column="2" FontFamily="Consolas" Style="{StaticResource RoundedTextBoxStyle}" views:UiAssist.Placeholder="{DynamicResource L_net_inline_token_ph}" TextChanged="WanFormField_Changed" />
                             </Grid>
 
                             <Grid Margin="0,0,0,12">
@@ -1677,8 +1680,15 @@
                                     <ColumnDefinition Width="156" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="{DynamicResource L_net_token_label}" VerticalAlignment="Center" FontSize="12.5" />
-                                <TextBox x:Name="WanTokenBox" Grid.Column="1" FontFamily="Consolas" Style="{StaticResource RoundedTextBoxStyle}" views:UiAssist.Placeholder="{DynamicResource L_net_token_ph}" TextChanged="WanFormField_Changed" />
+                                <TextBlock Grid.Column="0" Text="{DynamicResource L_net_backup_relays_label}" VerticalAlignment="Top" Margin="0,6,0,0" FontSize="12.5" />
+                                <StackPanel Grid.Column="1">
+                                    <StackPanel x:Name="WanBackupRelaysPanel" />
+                                    <WrapPanel Margin="0,4,0,0" VerticalAlignment="Center">
+                                        <Button x:Name="AddBackupRelayBtn" Content="{DynamicResource L_net_add_backup_relay}" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4" FontSize="11.5" Margin="0,0,8,4" Click="AddBackupRelayBtn_Click" />
+                                        <Button x:Name="FetchBackupRelaysBtn" Content="{DynamicResource L_net_fetch_backup_relays}" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4" FontSize="11.5" Margin="0,0,10,4" Click="FetchBackupRelaysBtn_Click" />
+                                        <TextBlock Text="{DynamicResource L_net_backup_relays_hint}" VerticalAlignment="Center" FontSize="11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,4" />
+                                    </WrapPanel>
+                                </StackPanel>
                             </Grid>
 
                             <Grid Margin="0,0,0,10">

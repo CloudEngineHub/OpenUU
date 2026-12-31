@@ -126,6 +126,22 @@ public partial class ProxyWindow : Window
     private double _wheelLineRemainder;
     private long _lastWheelMs;
     private uint? _remoteCopyClipboardSeq;
+    private long _remoteCopyTickMs;
+
+    private void NoteRemoteCopyIssued()
+    {
+        _remoteCopyClipboardSeq = Win32Interop.GetClipboardSequenceNumber();
+        _remoteCopyTickMs = Environment.TickCount64;
+    }
+
+    private bool ShouldPushClipboardBeforePaste()
+    {
+        if (_remoteCopyClipboardSeq is not uint expectedSeq)
+            return true;
+        if (Win32Interop.GetClipboardSequenceNumber() != expectedSeq)
+            return true;
+        return (Environment.TickCount64 - _remoteCopyTickMs) >= 1500;
+    }
     private readonly List<DragOutItemDescriptor> _pendingDragOutItems = new();
     private readonly Dictionary<int, (uint WindowId, uint CgKey, uint Modifiers)> _activeSentKeys = new();
     private System.Windows.Input.Cursor _remoteCursor = System.Windows.Input.Cursors.Arrow;
@@ -1367,10 +1383,9 @@ public partial class ProxyWindow : Window
                                    (!isMacHost || (mods & KeyCodeMapper.ModCmd) != 0);
 
             if (!e.IsRepeat && isEffectiveCopy)
-                _remoteCopyClipboardSeq = Win32Interop.GetClipboardSequenceNumber();
+                NoteRemoteCopyIssued();
 
-            if (!e.IsRepeat && isEffectivePaste &&
-                Win32Interop.GetClipboardSequenceNumber() != _remoteCopyClipboardSeq)
+            if (!e.IsRepeat && isEffectivePaste && ShouldPushClipboardBeforePaste())
             {
                 OnBeforePasteShortcut?.Invoke();
             }
@@ -2575,12 +2590,12 @@ public partial class ProxyWindow : Window
         menu.Items.Add(new WpfSeparator());
         AddItem($"Ctrl + C  ({L10n.T("proxy.win_key_copy")})", () =>
         {
-            _remoteCopyClipboardSeq = Win32Interop.GetClipboardSequenceNumber();
+            NoteRemoteCopyIssued();
             SendChord(8 /* C */, KeyCodeMapper.ModCtrl);
         });
         AddItem($"Ctrl + V  ({L10n.T("proxy.win_key_paste")})", () =>
         {
-            if (Win32Interop.GetClipboardSequenceNumber() != _remoteCopyClipboardSeq)
+            if (ShouldPushClipboardBeforePaste())
                 OnBeforePasteShortcut?.Invoke();
             SendChord(9 /* V */, KeyCodeMapper.ModCtrl);
         });
