@@ -4,6 +4,42 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.14.0-exp.2] - 2026-12-30 (Beta Pre-release)
+
+### English
+
+**Beta update (`exp.2`) restoring instant WeChat / remote-app file drag-out detection (including Full Desktop mode), adding a live in-window visual drag follower ("follows cursor") before border handoff, and fixing 120Hz sub-pixel drag delta truncation & `file:///.file/id=...` file-reference URL extraction — alongside all `v0.14.0` Beta features (cloud direct-IP backup relays, native Remote File Manager folder drag-out/drop-in, key-hold auto-repeat, and `A → B → A` clipboard sync).**
+
+> **Important:** Please update **both the Controller and the Host** to `v0.14.0-exp.2` so the Host-side `.drag` pasteboard & sub-pixel drag fixes and Client-side visual drag follower work together seamlessly.
+
+#### What's New & Fixed in `v0.14.0-exp.2`
+- **Instant Drag-Out Pasteboard Probing & Full-Desktop Support (macOS Host, `InputInjector`).** Removed the outer-`56pt` edge gate and one-shot probe latch introduced in `exp.1` that caused WeChat file/image drag-outs to miss `.drag` detection or arrive after the cursor had already exited the proxy window; `.drag` probing now begins immediately on left-button drag (with re-armable `[35, 90, 180, 320] ms` polling waves) in both Single-Window Coherence and Full-Desktop modes.
+- **Live In-Window File Drag Follower & Seamless Border Handoff (macOS & Windows Clients, `ProxyWindowController`, `ProxyWindow`).** Added a click-through floating file-icon + filename drag badge (`InWindowDragPreviewView` + `dragCopy` cursor) that smoothly tracks the cursor inside single-window streams (where macOS `ScreenCaptureKit` omits system-level `CoreDrag` overlays) without hijacking internal drags (e.g., forwarding between WeChat conversations), handing off cleanly to native Finder / Explorer drag-and-drop at the window border.
+- **Sub-Pixel Drag Delta Preservation & File-Reference URL Resolution (`InputInjector`).** Preserved fractional `< 0.5pt` drag remainders across 120Hz trackpad / scaled-window ticks so `mouseEventDeltaX/Y` never rounds to `0` on slow drags, resolved macOS `file:///.file/id=...` reference URLs on `.drag`, and enabled `0`-byte empty file drag-out.
+
+#### `v0.14.0` Beta Feature Highlights (Carried Forward from `exp.1`)
+- **Cloud-Dispatched Direct-IP Backup Relays & Daily Side-by-Side Diff Prompt.** Multi-node backup relays supporting bare `IP` / `IP:port` endpoints, widened inline `[ Endpoint / Bare IP ]  [ Per-Node Auth Token ]` dual-box inputs across all platforms, first-launch silent auto-claim from `/v1/relay-pool`, and a custom side-by-side comparison dialog (**Apply Changes / Cancel / Don't Remind Again**) on 24-hour checks.
+- **Native Folder Drag-Out / Drop-In in Remote File Manager & Video-Aware Pacing.** Drag entire remote folders or files directly to macOS Finder / Desktop via `NSFilePromiseProvider` (or drop local folders into remote directories), paired with video-aware background upload pacing (`~3 Mbps` Relay, `24 Mbps` WAN Direct).
+- **macOS Mouse Release Recovery, Double-Click Coalescing, Three-Finger Drag & WeChat 4.0 Popovers.** Per-button mouse release recovery across `~0.8s` Three-Finger Drag clutches, Qt 6 double-click coordinate anchoring, and accurate interactive floating popover routing for WeChat 4.0 `@` pickers and avatar menus.
+- **Cross-Platform Key-Hold Auto-Repeat, Mobile Sticky Modifiers & `A → B → A` Clipboard Sync (#99).** Continuous held-key repeat across macOS, Linux, Android, iPadOS, and Web; preserved virtual sticky modifiers (`⇧ / ⌘ / ⌥ / ⌃`); active-clipboard origin tracking for `A → B → A` re-copy sync; atomic Win32 clipboard capture; and Official WeChat Group 2 QR code update.
+
+### 简体中文
+
+**Beta 更新版（`exp.2`）：修复 `exp.1` 中微信及远程应用文件无法拖出到本地电脑、按住左键拖动时文件不跟随鼠标的问题，新增远程窗口内实时跟随光标的文件拖拽预览浮层，并修复 120Hz 触控板亚像素拖拽增量归零与 `file:///.file/id=...` 引用路径解析；同时完整包含 `v0.14.0` Beta 全部新特性（云端直连 IP 备用中继、远程文件管理器原生文件夹拖出/拖入、全平台长按连发与 `A → B → A` 双向剪贴板同步）。**
+
+> **升级提示：** 请将**主控端与被控端同时更新至 `v0.14.0-exp.2`**，以使被控端起拖即时探测与主控端窗口内跟随浮层完整协同生效。
+
+#### `v0.14.0-exp.2` 核心修复与改进
+- **恢复起拖即时探测 `.drag` 剪贴板并补齐整台桌面拖出（macOS 被控端，`InputInjector`）。** 移除 `exp.1` 中将 `.drag` 探测推迟到窗口外圈 `56pt` 边缘的门控及一次性探测锁死标志（此前会导致从右侧消息起拖过早耗尽探测，或从窗口中部快速拖出边界时主控端尚未收到文件信息）；现起拖即刻探测并支持 `[35, 90, 180, 320] ms` 可重触发动态轮询，同时支持单窗口与**整台电脑桌面**模式。
+- **远程窗口内文件拖拽实时“跟着走”预览与越界无缝接管（macOS & Windows 控制端，`ProxyWindowController`、`ProxyWindow`）。** 针对单窗口采集不包含 macOS 系统级 `CoreDrag` 拖拽浮层的问题，新增点击穿透的文件图标+文件名实时跟随浮层（及 `dragCopy` 复制光标）：在微信窗口内按住左键移动鼠标时文件会实时跟着光标走，且不干扰微信内“会话 A → 会话 B”拖拽转发；一旦越过远程窗口边界，立即无缝切换为本机原生访达 / 资源管理器拖放。
+- **120Hz 亚像素拖拽增量保留与 `file:///.file/id=...` 文件引用解析（`InputInjector`）。** 跨帧累计 `< 0.5pt` 的亚像素移动余数，杜绝慢速拖动或缩放窗口下 `mouseEventDeltaX/Y` 连续四舍五入为 `0`；支持解析 macOS `.drag` 剪贴板上的 `file:///.file/id=...` 文件引用 URL 及 `0` 字节空文件拖出。
+
+#### `v0.14.0` Beta 核心特性汇总（承接自 `exp.1`）
+- **云端下发裸 IP 备用中继与每日双栏对比提醒。** 支持多备用中继与裸 `IP` / `IP:端口` 直连自动协商，全平台统一加宽 `[ 节点地址 / 裸 IP ]  [ 独立鉴权密钥 ]` 同行双框输入，首次自动申领云端 `/v1/relay-pool` 备用节点，每 24 小时变更时弹出双栏对比面板（**确认修改 / 取消 / 不再提醒**）。
+- **远程文件管理器原生文件夹拖出 / 拖入与视频优先流控。** macOS 远程文件管理器支持直接将整个远端文件夹或文件拖出到桌面/访达，或将本地文件夹递归拖入上传，并在活跃远控视频流下自动对后台大文件平滑限速（中继 `~3 Mbps`、公网直连 `24 Mbps`）。
+- **macOS 鼠标释放防丢、双击锚定、三指拖移与微信 4.0 浮窗修复。** 适配三指拖移 `~0.8s` 离合等待期与按键释放恢复，修复 Qt 6 严格 `4px` 双击容差失效，精准路由微信 4.0 `@` 选人列表与头像右键菜单浮窗悬停点击。
+- **全平台长按连发、移动端修饰键保持与 `A → B → A` 剪贴板同步（#99）。** 补齐 macOS / Linux / Android / iPadOS / Web 长按方向键与退格连发及移动端粘滞修饰键保持，修复剪贴板 `A → B → A` 重复复制同步与 Windows 原生 Win32 原子剪贴板读写，并更新内置 **OpenUU 2群（微信）** 二维码。
+
 ## [v0.14.0-exp.1] - 2026-12-30 (Beta Pre-release)
 
 ### English

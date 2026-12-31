@@ -1162,6 +1162,7 @@ public partial class ProxyWindow : Window
         if (_isLeftMouseDown && e.LeftButton != MouseButtonState.Pressed && !_didStartLocalDragOut)
         {
             _isLeftMouseDown = false;
+            HideInWindowDragPreview();
             uint clickCount = _downClickCount[0];
             _downClickCount[0] = 1;
             if (InteractiveSurface.IsMouseCaptured)
@@ -1188,11 +1189,15 @@ public partial class ProxyWindow : Window
         {
             if (_didStartLocalDragOut) return;
 
-            // Hand off to local Windows Explorer Drag-Out as soon as Host notifies drag-out metadata and cursor nears border
-            if (_pendingDragOutItems.Count > 0 && IsNearEdge(local))
+            // Hand off to local Windows Explorer Drag-Out once Host notifies drag-out metadata and cursor crosses border
+            if (_pendingDragOutItems.Count > 0)
             {
-                BeginNativeWindowsDragOut();
-                return;
+                if (ShouldHandOffToLocalDragOut(local))
+                {
+                    BeginNativeWindowsDragOut();
+                    return;
+                }
+                ShowOrUpdateInWindowDragPreview(local);
             }
 
             uint btn = e.RightButton == MouseButtonState.Pressed ? 1u : (e.MiddleButton == MouseButtonState.Pressed ? 2u : 0u);
@@ -1258,6 +1263,7 @@ public partial class ProxyWindow : Window
             _isLeftMouseDown = true;
             _didStartLocalDragOut = false;
             _pendingDragOutItems.Clear();
+            HideInWindowDragPreview();
             InteractiveSurface.CaptureMouse();
         }
 
@@ -1292,6 +1298,7 @@ public partial class ProxyWindow : Window
         {
             bool hadLeftDown = _isLeftMouseDown;
             _isLeftMouseDown = false;
+            HideInWindowDragPreview();
             if (InteractiveSurface.IsMouseCaptured)
                 InteractiveSurface.ReleaseMouseCapture();
 
@@ -1676,11 +1683,41 @@ public partial class ProxyWindow : Window
         return raw.Where(p => File.Exists(p) && !p.EndsWith(".downloading", StringComparison.OrdinalIgnoreCase)).ToList();
     }
 
-    private bool IsNearEdge(System.Windows.Point pt)
+    private bool ShouldHandOffToLocalDragOut(System.Windows.Point pt)
     {
         double w = InteractiveSurface.ActualWidth;
         double h = InteractiveSurface.ActualHeight;
-        return pt.X <= 6 || pt.Y <= 6 || pt.X >= w - 6 || pt.Y >= h - 6;
+        if (w <= 0 || h <= 0) return false;
+        if (pt.X < 0 || pt.Y < 0 || pt.X >= w || pt.Y >= h)
+            return true;
+        if (WindowState == WindowState.Maximized || _capsuleMaximizeSnapshot != null)
+            return pt.X <= 2 || pt.Y <= 2 || pt.X >= w - 2 || pt.Y >= h - 2;
+        return false;
+    }
+
+    private void ShowOrUpdateInWindowDragPreview(System.Windows.Point local)
+    {
+        if (_pendingDragOutItems.Count == 0 || _didStartLocalDragOut || !_isLeftMouseDown)
+        {
+            HideInWindowDragPreview();
+            return;
+        }
+        var first = _pendingDragOutItems[0];
+        string label = _pendingDragOutItems.Count > 1
+            ? $"{first.Filename} (+{_pendingDragOutItems.Count - 1})"
+            : first.Filename;
+        if (InWindowDragPreviewLabel.Text != label)
+            InWindowDragPreviewLabel.Text = label;
+        InWindowDragPreviewTransform.X = Math.Round(local.X + 12);
+        InWindowDragPreviewTransform.Y = Math.Round(local.Y + 12);
+        if (InWindowDragPreview.Visibility != Visibility.Visible)
+            InWindowDragPreview.Visibility = Visibility.Visible;
+    }
+
+    private void HideInWindowDragPreview()
+    {
+        if (InWindowDragPreview.Visibility != Visibility.Collapsed)
+            InWindowDragPreview.Visibility = Visibility.Collapsed;
     }
 
     public bool DeliverDragOutItems(IReadOnlyList<DragOutItemDescriptor> items)
@@ -1693,9 +1730,12 @@ public partial class ProxyWindow : Window
             if (_pendingDragOutItems.All(x => x.BlobId != item.BlobId))
                 _pendingDragOutItems.Add(item);
         }
-        if (_pendingDragOutItems.Count > 0 && IsNearEdge(_lastMouseLocalPt))
+        if (_pendingDragOutItems.Count > 0)
         {
-            BeginNativeWindowsDragOut();
+            if (ShouldHandOffToLocalDragOut(_lastMouseLocalPt))
+                BeginNativeWindowsDragOut();
+            else
+                ShowOrUpdateInWindowDragPreview(_lastMouseLocalPt);
         }
         return _pendingDragOutItems.Count > 0;
     }
@@ -1704,6 +1744,7 @@ public partial class ProxyWindow : Window
     {
         if (_didStartLocalDragOut || _pendingDragOutItems.Count == 0) return;
 
+        HideInWindowDragPreview();
         var descriptors = _pendingDragOutItems.ToArray();
         var (dropPaths, allowedEffects, preparedItems) = DragOutTransferCoordinator.Shared.PrepareDragSession(descriptors);
         if (dropPaths.Length == 0) return;

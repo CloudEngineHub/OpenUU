@@ -275,6 +275,36 @@
                        LineHeight="15" />
         </Border>
 
+        <!-- Click-through In-Window Remote File Drag Follower -->
+        <Border x:Name="InWindowDragPreview"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                Padding="10,5"
+                CornerRadius="9"
+                Background="#E018181B"
+                BorderBrush="#40FFFFFF"
+                BorderThickness="1"
+                Visibility="Collapsed"
+                IsHitTestVisible="False">
+            <Border.RenderTransform>
+                <TranslateTransform x:Name="InWindowDragPreviewTransform" />
+            </Border.RenderTransform>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="📄"
+                           FontSize="14"
+                           Margin="0,0,6,0"
+                           VerticalAlignment="Center" />
+                <TextBlock x:Name="InWindowDragPreviewLabel"
+                           Text=""
+                           MaxWidth="180"
+                           TextTrimming="CharacterEllipsis"
+                           Foreground="White"
+                           FontSize="11.5"
+                           FontWeight="Medium"
+                           VerticalAlignment="Center" />
+            </StackPanel>
+        </Border>
+
         <!-- Drag-and-Drop File Zone Overlay -->
         <Border x:Name="FileDropOverlay"
                 Background="#243B82F6"

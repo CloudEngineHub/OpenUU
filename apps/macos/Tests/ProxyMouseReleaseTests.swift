@@ -195,20 +195,63 @@ struct ProxyMouseReleaseTests {
         check(sink.events.map(\.type) == [1, 3, 2],
               "resumed drag after clutch/lock pause must re-open press and forward drag + release")
 
-        // Host drag-out edge gate: Conversation A (right pane, including right-aligned sent bubble at x=1205 moving left) -> Conversation B (x=185)
-        let weChatSize = CGSize(width: 1251, height: 835)
-        check(!InputInjector.isApproachingWindowEdgeForDragOut(relX: 1205, relY: 362, contentSize: weChatSize, deltaX: -8, deltaY: 0),
-              "dragging inward from right-aligned sent image bubble must not trigger drag-out extraction")
-        check(!InputInjector.isApproachingWindowEdgeForDragOut(relX: 640, relY: 320, contentSize: weChatSize, deltaX: -24, deltaY: -4),
-              "mid-window drag must not trigger drag-out extraction")
-        check(!InputInjector.isApproachingWindowEdgeForDragOut(relX: 185, relY: 260, contentSize: weChatSize, deltaX: -6, deltaY: 0),
-              "dropping onto Conversation B in left conversation list must not trigger drag-out extraction")
-        check(InputInjector.isApproachingWindowEdgeForDragOut(relX: 36, relY: 260, contentSize: weChatSize, deltaX: -6, deltaY: 0),
-              "dragging outward into outer 56pt border zone must pre-arm drag-out extraction")
-        check(InputInjector.isApproachingWindowEdgeForDragOut(relX: 1215, relY: 362, contentSize: weChatSize, deltaX: 8, deltaY: 0),
-              "dragging outward toward right window border must pre-arm drag-out extraction")
-        check(InputInjector.isApproachingWindowEdgeForDragOut(relX: 0, relY: 362, contentSize: weChatSize, deltaX: 0, deltaY: 0),
-              "clamped border drag coordinate must always trigger drag-out extraction")
+        // Sub-pixel drag delta preservation (< 0.5pt/tick on 120Hz trackpads / scaled proxy windows must not round to 0):
+        var dragAnchor: CGPoint? = CGPoint(x: 487, y: 398)
+        var totalDX: Int64 = 0
+        var totalDY: Int64 = 0
+        for step in 1...100 {
+            let pt = CGPoint(x: 487.0 + CGFloat(step) * 0.35, y: 398.0 - CGFloat(step) * 0.25)
+            let d = InputInjector.computeSubpixelPreservingDragDelta(to: pt, anchor: &dragAnchor)
+            totalDX += d.dx
+            totalDY += d.dy
+        }
+        check(totalDX == 35 && totalDY == -25,
+              "100 sub-0.5pt 120Hz drag ticks must accumulate exact integer deltas (got \(totalDX), \(totalDY))")
+
+        // File-reference URL (`file:///.file/id=...`) and 0-byte file extraction from drag pasteboard:
+        let tmpDragDir = FileManager.default.temporaryDirectory.appendingPathComponent("openuu-test-drag-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDragDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDragDir) }
+        let mdFile = tmpDragDir.appendingPathComponent("repo_serverf.md")
+        let emptyFile = tmpDragDir.appendingPathComponent("empty.txt")
+        FileManager.default.createFile(atPath: mdFile.path, contents: Data("# hello\n".utf8))
+        FileManager.default.createFile(atPath: emptyFile.path, contents: Data())
+
+        let testPB = NSPasteboard.withUniqueName()
+        testPB.clearContents()
+        let pbItem1 = NSPasteboardItem()
+        let refString = ((mdFile as NSURL).fileReferenceURL()?.absoluteString) ?? mdFile.absoluteString
+        pbItem1.setString(refString, forType: .fileURL)
+        let pbItem2 = NSPasteboardItem()
+        pbItem2.setString(emptyFile.absoluteString, forType: .fileURL)
+        testPB.writeObjects([pbItem1, pbItem2])
+        let extractedURLs = InputInjector.extractRegularFileURLs(from: testPB)
+        check(extractedURLs.map(\.lastPathComponent) == ["repo_serverf.md", "empty.txt"],
+              "extractRegularFileURLs must resolve file:///.file/id=... reference URLs and accept 0-byte files")
+        testPB.releaseGlobally()
+
+        // In-window visual drag follower ("跟着走") + non-hijacking internal drop (Conversation A -> Conversation B):
+        sink.events.removeAll()
+        view.mouseDown(with: event(.leftMouseDown, x: 540))
+        view.mouseDragged(with: event(.leftMouseDragged, x: 420))
+        check(!view.isShowingInWindowDragPreview, "drag preview must remain hidden before drag-out items arrive")
+        let previewBlobID = "test-inwin-drag-\(UUID().uuidString)"
+        let desc = DragOutTransferCoordinator.shared.registerTransferStarted(
+            blobID: previewBlobID,
+            filename: "repo_serverf.md",
+            totalBytes: 10_484
+        )
+        check(view.deliverDragOutItems([desc]), "active left-drag inside window must accept drag-out descriptor")
+        check(view.isShowingInWindowDragPreview, "in-window drag preview must appear immediately once descriptor arrives")
+        let centerAt420 = view.inWindowDragPreviewCenter
+        view.mouseDragged(with: event(.leftMouseDragged, x: 210))
+        let centerAt210 = view.inWindowDragPreviewCenter
+        check(view.isShowingInWindowDragPreview && abs((centerAt420.x - centerAt210.x) - 210) <= 2,
+              "in-window drag preview must follow cursor smoothly across remote window without hijacking internal drag")
+        view.mouseUp(with: event(.leftMouseUp, x: 210))
+        check(!view.isShowingInWindowDragPreview, "releasing inside remote window must hide in-window drag preview cleanly")
+        check(sink.events.map(\.type) == [1, 3, 3, 2],
+              "internal Conversation A -> Conversation B drag must still forward all down/drag/up events to remote window")
 
         // Double-click delivery regression checks (macOS -> macOS / Qt 6 WeChat 4px double-click slop & cursor restore):
         check(InputInjector.postClickCursorRestoreDelayMs >= 550,

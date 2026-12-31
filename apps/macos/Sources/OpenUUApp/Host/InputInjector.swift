@@ -30,6 +30,7 @@ final class InputInjector: @unchecked Sendable {
     private var isRemoteMouseButtonDown: Bool { remoteMouseButton != nil }
     private var lastMouseDownPostedAt: CFAbsoluteTime = 0
     private var lastMouseEventPoint: CGPoint?
+    private var lastDragDeltaAnchorPoint: CGPoint?
     private struct MultiClickHostAnchor {
         let windowID: CGWindowID
         let button: CGMouseButton
@@ -51,8 +52,9 @@ final class InputInjector: @unchecked Sendable {
     static let postClickHoverDeadzonePt: CGFloat = 12.0
     private var dragPasteboardBaselineCount: Int = 0
     private var dragOutEmittedForCurrentDrag: Bool = false
-    private var dragOutProbeScheduledForCurrentDrag: Bool = false
+    private var dragOutProbeWaveInFlight: Bool = false
     private var dragOutExtractInFlight: Bool = false
+    private var lastLoggedUnsupportedDragPBCount: Int = -1
     private var dragSessionGeneration: UInt64 = 0
     private var suppressedCmdWKeyUpWindowID: CGWindowID = 0
     private var lastHoverTime: CFAbsoluteTime = 0
@@ -392,11 +394,20 @@ final class InputInjector: @unchecked Sendable {
         }
         remoteMouseButton = nil
         lastMouseEventPoint = nil
+        lastDragDeltaAnchorPoint = nil
         lastMultiClickAnchor = nil
-        dragOutEmittedForCurrentDrag = false
-        dragOutProbeScheduledForCurrentDrag = false
-        dragOutExtractInFlight = false
+        resetDragOutSessionState(captureBaseline: false)
+    }
+
+    private func resetDragOutSessionState(captureBaseline: Bool) {
         dragSessionGeneration &+= 1
+        if captureBaseline {
+            dragPasteboardBaselineCount = NSPasteboard(name: .drag).changeCount
+        }
+        dragOutEmittedForCurrentDrag = false
+        dragOutProbeWaveInFlight = false
+        dragOutExtractInFlight = false
+        lastLoggedUnsupportedDragPBCount = -1
     }
 
     private func beginMousePress(_ button: CGMouseButton, at point: CGPoint) {
@@ -407,6 +418,21 @@ final class InputInjector: @unchecked Sendable {
         }
         remoteMouseButton = button
         lastMouseEventPoint = point
+        lastDragDeltaAnchorPoint = point
+        resetDragOutSessionState(captureBaseline: button == .left)
+    }
+
+    /// Computes integer `CGEvent` drag deltas while retaining sub-pixel movement remainders across 120Hz ticks
+    /// so slow trackpad drags or scaled proxy windows (`< 0.5pt`/tick) never round to `0` on every event.
+    static func computeSubpixelPreservingDragDelta(to target: CGPoint, anchor: inout CGPoint?) -> (dx: Int64, dy: Int64) {
+        guard let prev = anchor else {
+            anchor = target
+            return (0, 0)
+        }
+        let dx = Int64((target.x - prev.x).rounded())
+        let dy = Int64((target.y - prev.y).rounded())
+        anchor = CGPoint(x: prev.x + CGFloat(dx), y: prev.y + CGFloat(dy))
+        return (dx, dy)
     }
 
     func handleControlEvent(_ msg: ControlEventMessage) {
@@ -848,15 +874,15 @@ final class InputInjector: @unchecked Sendable {
             } else if type == 3 {
                 pendingCursorRestore?.cancel()
                 pendingCursorRestore = nil
-                if let prev = lastMouseEventPoint {
-                    dx = Int64((point.x - prev.x).rounded())
-                    dy = Int64((point.y - prev.y).rounded())
-                }
+                let delta = Self.computeSubpixelPreservingDragDelta(to: point, anchor: &lastDragDeltaAnchorPoint)
+                dx = delta.dx
+                dy = delta.dy
                 lastMouseEventPoint = point
             } else if type == 2 {
                 if remoteMouseButton == cgButton {
                     remoteMouseButton = nil
                     lastMouseEventPoint = nil
+                    lastDragDeltaAnchorPoint = nil
                 }
                 pendingCursorRestore?.cancel()
                 pendingCursorRestore = nil
@@ -904,6 +930,11 @@ final class InputInjector: @unchecked Sendable {
             if type == 1 || type == 3 {
                 mouseClickInspectGen &+= 1
                 isHostCursorRestored = false
+            }
+            if type == 3, cgButton == .left {
+                probeDragPasteboardDuringLeftDrag()
+            } else if type == 2 {
+                resetDragOutSessionState(captureBaseline: false)
             }
             if type == 2 && (!flags.isEmpty || !activeInjectedModifiers.isEmpty) {
                 releaseAllInjectedModifiers()
@@ -1445,11 +1476,6 @@ final class InputInjector: @unchecked Sendable {
 
         if type == 1 {
             beginMousePress(cgButton, at: clickPoint)
-            dragSessionGeneration &+= 1
-            dragPasteboardBaselineCount = NSPasteboard(name: .drag).changeCount
-            dragOutEmittedForCurrentDrag = false
-            dragOutProbeScheduledForCurrentDrag = false
-            dragOutExtractInFlight = false
             captureHostCursorBeforeWarp()
 
             let changedZOrder = bringTargetWindowToFront(
@@ -1499,10 +1525,9 @@ final class InputInjector: @unchecked Sendable {
         } else if type == 3 {
             pendingCursorRestore?.cancel()
             pendingCursorRestore = nil
-            if let prev = lastMouseEventPoint {
-                dragDeltaX = Int64((clickPoint.x - prev.x).rounded())
-                dragDeltaY = Int64((clickPoint.y - prev.y).rounded())
-            }
+            let delta = Self.computeSubpixelPreservingDragDelta(to: clickPoint, anchor: &lastDragDeltaAnchorPoint)
+            dragDeltaX = delta.dx
+            dragDeltaY = delta.dy
             lastMouseEventPoint = clickPoint
             // Do NOT call CGWarpMouseCursorPosition on every drag tick (it suppresses drag deltas and breaks
             // AppKit/WeChat drag initiation on Virtual Displays!). Only warp if the cursor drifted off-display.
@@ -1516,6 +1541,7 @@ final class InputInjector: @unchecked Sendable {
             if remoteMouseButton == cgButton {
                 remoteMouseButton = nil
                 lastMouseEventPoint = nil
+                lastDragDeltaAnchorPoint = nil
             }
             pendingCursorRestore?.cancel()
             pendingCursorRestore = nil
@@ -1556,40 +1582,13 @@ final class InputInjector: @unchecked Sendable {
             releaseAllInjectedModifiers()
         }
 
-        // Detect when the remote app (e.g. WeChat) drags file(s) or an image toward the window border so we can
-        // stream them to the Client for native drag-out to Client Desktop/Finder without blocking `injectQueue`
-        // or flooding the QUIC uplink during purely internal drags (such as dragging an image from Conversation A
-        // to Conversation B inside WeChat).
-        if type == 3, cgButton == .left, !dragOutEmittedForCurrentDrag {
-            if Self.isApproachingWindowEdgeForDragOut(
-                relX: relX,
-                relY: relY,
-                contentSize: prepared.contentFrame.size,
-                deltaX: dragDeltaX,
-                deltaY: dragDeltaY
-            ) {
-                checkDragPasteboardForDragOut()
-                if !dragOutEmittedForCurrentDrag && !dragOutProbeScheduledForCurrentDrag {
-                    dragOutProbeScheduledForCurrentDrag = true
-                    let gen = dragSessionGeneration
-                    for delayMs in [35, 90, 180] {
-                        injectQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-                            guard let self, self.dragSessionGeneration == gen else { return }
-                            self.checkDragPasteboardForDragOut()
-                        }
-                    }
-                }
-            }
-            let now = CFAbsoluteTimeGetCurrent()
-            if now - lastDragCursorInspectTime >= 0.065 {
-                lastDragCursorInspectTime = now
-                inspectAndEmitCursorShape()
-            }
+        // Proactively detect when the remote app (e.g. WeChat) populates macOS's `.drag` pasteboard as soon as
+        // a drag starts so the Client can immediately render an in-window drag follower ("跟着走") and have the
+        // transfer pre-staged for instant native NSDraggingSession handoff when crossing the proxy window border.
+        if type == 3, cgButton == .left {
+            probeDragPasteboardDuringLeftDrag()
         } else if type == 2 {
-            dragSessionGeneration &+= 1
-            dragOutEmittedForCurrentDrag = false
-            dragOutProbeScheduledForCurrentDrag = false
-            dragOutExtractInFlight = false
+            resetDragOutSessionState(captureBaseline: false)
         }
 
         if type == 1 || type == 3 {
@@ -1966,37 +1965,39 @@ final class InputInjector: @unchecked Sendable {
         return flags
     }
 
-    /// Returns `true` when a drag cursor is near (and not moving inward away from) any outer edge of `contentSize`,
-    /// arming drag-out pasteboard extraction before the pointer crosses out of the window while skipping extraction
-    /// and upload completely for internal drags (e.g. Conversation A -> Conversation B in WeChat).
-    static func isApproachingWindowEdgeForDragOut(
-        relX: CGFloat,
-        relY: CGFloat,
-        contentSize: CGSize,
-        deltaX: Int64,
-        deltaY: Int64
-    ) -> Bool {
-        let w = contentSize.width
-        let h = contentSize.height
-        guard w > 0, h > 0 else { return true }
-        // Always trigger when already clamped right against the border (`<= 4pt`).
-        if relX <= 4 || relY <= 4 || relX >= w - 4 || relY >= h - 4 {
-            return true
+    private func probeDragPasteboardDuringLeftDrag() {
+        if !dragOutEmittedForCurrentDrag {
+            checkDragPasteboardForDragOut()
+            if !dragOutEmittedForCurrentDrag && !dragOutProbeWaveInFlight {
+                dragOutProbeWaveInFlight = true
+                let gen = dragSessionGeneration
+                let delays = [35, 90, 180, 320]
+                for (idx, delayMs) in delays.enumerated() {
+                    let isLastInWave = idx == delays.count - 1
+                    injectQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                        guard let self, self.dragSessionGeneration == gen else { return }
+                        if isLastInWave {
+                            // Allow subsequent drag motion to re-arm another probe wave if the user paused
+                            // before crossing the remote toolkit's drag-initiation distance threshold.
+                            self.dragOutProbeWaveInFlight = false
+                        }
+                        self.checkDragPasteboardForDragOut()
+                    }
+                }
+            }
         }
-        let sideMargin: CGFloat = min(56, w * 0.18)
-        let topMargin: CGFloat = min(44, h * 0.18)
-        let bottomMargin: CGFloat = min(56, h * 0.18)
-        if relX <= sideMargin && deltaX <= 0 { return true }
-        if relX >= w - sideMargin && deltaX >= 0 { return true }
-        if relY <= topMargin && deltaY <= 0 { return true }
-        if relY >= h - bottomMargin && deltaY >= 0 { return true }
-        return false
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastDragCursorInspectTime >= 0.065 {
+            lastDragCursorInspectTime = now
+            inspectAndEmitCursorShape()
+        }
     }
 
     private func checkDragPasteboardForDragOut() {
         guard isRemoteMouseButtonDown, !dragOutEmittedForCurrentDrag, !dragOutExtractInFlight else { return }
         let dragPB = NSPasteboard(name: .drag)
-        guard dragPB.changeCount != dragPasteboardBaselineCount else { return }
+        let currentCount = dragPB.changeCount
+        guard currentCount != dragPasteboardBaselineCount else { return }
 
         let regularFiles = Self.extractRegularFileURLs(from: dragPB)
         if !regularFiles.isEmpty {
@@ -2037,8 +2038,11 @@ final class InputInjector: @unchecked Sendable {
             }
             return
         }
-        let typeNames = (dragPB.types ?? []).map(\.rawValue).joined(separator: ", ")
-        OpenUULogger.shared.debug("DRAG", "dragPB changed count=\(dragPB.changeCount) no file/img types=[\(typeNames)]")
+        if lastLoggedUnsupportedDragPBCount != currentCount {
+            lastLoggedUnsupportedDragPBCount = currentCount
+            let typeNames = (dragPB.types ?? []).map(\.rawValue).joined(separator: ", ")
+            OpenUULogger.shared.debug("DRAG", "dragPB changed count=\(currentCount) no file/img types=[\(typeNames)]")
+        }
     }
 
     private static func encodeDraggedImageToTempFile(rawPNG: Data?, rawTIFF: Data?) -> URL? {
@@ -2063,19 +2067,21 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
-    private static func extractRegularFileURLs(from pb: NSPasteboard) -> [URL] {
+    static func extractRegularFileURLs(from pb: NSPasteboard) -> [URL] {
         var collected: [URL] = []
         var seen: Set<String> = []
-        func appendIfValid(_ url: URL) {
-            guard url.isFileURL else { return }
+        func appendIfValid(_ rawURL: URL) {
+            guard rawURL.isFileURL else { return }
+            // Resolve macOS `file:///.file/id=...` file-reference URLs placed on `.drag` pasteboard items.
+            let url = ((rawURL as NSURL).filePathURL ?? rawURL).standardizedFileURL
             let path = url.path
-            guard seen.insert(path).inserted else { return }
+            guard !path.isEmpty, seen.insert(path).inserted else { return }
             var isDir: ObjCBool = false
             let fm = FileManager.default
             guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return }
             let maxBytes: Int64 = 512 * 1024 * 1024
-            let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
-            if size > 0 && size <= maxBytes {
+            let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? -1
+            if size >= 0 && size <= maxBytes {
                 collected.append(url)
             }
         }

@@ -1258,8 +1258,14 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private let hoverBar = HoverTitlebarView()
     private let debugHUD = DebugStatsHUDView()
     private let scaleBadge = ScaleHUDView()
+    private let inWindowDragPreview = InWindowDragPreviewView()
     private let dropOverlay = FileDropOverlayView()
     private let reconnectOverlay = ReconnectLoadingOverlayView()
+
+    var isShowingInWindowDragPreview: Bool { !inWindowDragPreview.isHidden }
+    var inWindowDragPreviewCenter: NSPoint {
+        NSPoint(x: inWindowDragPreview.frame.midX, y: inWindowDragPreview.frame.midY)
+    }
     private var scaleBadgeHideTask: Task<Void, Never>?
     private var isDebugHUDEnabled = false
     private var isDebugHUDOnRight = false
@@ -1353,6 +1359,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
         scaleBadge.isHidden = true
         addSubview(scaleBadge)
+
+        inWindowDragPreview.isHidden = true
+        addSubview(inWindowDragPreview)
 
         dropOverlay.isHidden = true
         addSubview(dropOverlay)
@@ -1654,7 +1663,11 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         currentRemoteCursor = cursor
         if isMouseInside || !mousePresses.isEmpty {
-            cursor.set()
+            if !pendingDragOutItems.isEmpty && !didStartLocalDragOut && mousePresses[0] != nil {
+                NSCursor.dragCopy.set()
+            } else {
+                cursor.set()
+            }
         }
     }
 
@@ -1960,6 +1973,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             didStartLocalDragOut = false
             pendingDragOutItems.removeAll()
             activeDraggedOutBlobIDs.removeAll()
+            hideInWindowDragPreview()
             lastDragEvent = event
             onDebugLog?(L10n.f("log.proxy_sent_click", x, y, remoteWindowID))
         }
@@ -2033,10 +2047,14 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         guard let press = takeMousePress(button) else { return }
         if button == 0 {
             lastDragEvent = nil
+            hideInWindowDragPreview()
             let unclaimed = pendingDragOutItems
             pendingDragOutItems.removeAll()
             for item in unclaimed {
                 DragOutTransferCoordinator.shared.abandonUnclaimedDragOut(blobID: item.blobID)
+            }
+            if isMouseInside {
+                currentRemoteCursor.set()
             }
         }
         let (rawX, rawY) = event.map { remotePoint(from: $0) } ?? (press.x, press.y)
@@ -2103,11 +2121,29 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             return false
         }
         let winFrame = win.frame
-        if winFrame.minX <= screenFrame.minX + 1.0 && local.x <= 1.0 { return true }
-        if winFrame.maxX >= screenFrame.maxX - 1.0 && local.x >= bounds.width - 1.0 { return true }
-        if winFrame.minY <= screenFrame.minY + 1.0 && local.y <= 1.0 { return true }
-        if winFrame.maxY >= screenFrame.maxY - 1.0 && local.y >= bounds.height - 1.0 { return true }
+        if winFrame.minX <= screenFrame.minX + 2.0 && local.x <= 2.0 { return true }
+        if winFrame.maxX >= screenFrame.maxX - 2.0 && local.x >= bounds.width - 2.0 { return true }
+        if winFrame.minY <= screenFrame.minY + 2.0 && local.y <= 2.0 { return true }
+        if winFrame.maxY >= screenFrame.maxY - 2.0 && local.y >= bounds.height - 2.0 { return true }
         return false
+    }
+
+    private func showOrUpdateInWindowDragPreview(at local: NSPoint) {
+        guard !pendingDragOutItems.isEmpty, !didStartLocalDragOut, mousePresses[0] != nil,
+              bounds.contains(local) else {
+            hideInWindowDragPreview()
+            return
+        }
+        inWindowDragPreview.configure(items: pendingDragOutItems)
+        inWindowDragPreview.updatePosition(at: local)
+        inWindowDragPreview.isHidden = false
+        NSCursor.dragCopy.set()
+    }
+
+    private func hideInWindowDragPreview() {
+        if !inWindowDragPreview.isHidden {
+            inWindowDragPreview.isHidden = true
+        }
     }
 
     override func mouseDown(with event: NSEvent) { forwardMouseDown(event, button: 0) }
@@ -2120,20 +2156,25 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             forwardMouseDown(event, button: 0)
         }
         lastDragEvent = event
-        currentRemoteCursor.set()
         let local = convert(event.locationInWindow, from: nil)
         updateDebugHUDDodge(for: local)
         // As soon as Host notifies drag-out metadata (or finishes streaming) and cursor exits the window edge,
         // hand off immediately to a native local macOS NSDraggingSession onto Client Desktop / Finder!
-        if !pendingDragOutItems.isEmpty && shouldHandOffToLocalDragOut(at: local) {
-            beginNativeLocalDragOut(with: pendingDragOutItems, event: event)
-            return
+        if !pendingDragOutItems.isEmpty {
+            if shouldHandOffToLocalDragOut(at: local) {
+                beginNativeLocalDragOut(with: pendingDragOutItems, event: event, anchorLocalPoint: local)
+                return
+            }
+            showOrUpdateInWindowDragPreview(at: local)
+        } else {
+            currentRemoteCursor.set()
         }
         forwardMouseDrag(event, button: 0)
     }
 
-    /// Receives drag-out file descriptor(s) from Host as soon as the user drags near/across the remote window edge.
-    /// Returns `true` if this view accepted the drag-out (either queued while still inside window or started immediately).
+    /// Receives drag-out file descriptor(s) from Host as soon as the remote drag starts.
+    /// Shows an in-window visual drag follower while inside `bounds` (since single-window ScreenCaptureKit omits
+    /// macOS `CoreDrag`'s system-level drag overlay), and hands off immediately if already across the window edge.
     func deliverDragOutItems(_ descriptors: [DragOutItemDescriptor]) -> Bool {
         guard !descriptors.isEmpty, mousePresses[0] != nil, !didStartLocalDragOut else {
             return false
@@ -2142,17 +2183,29 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             pendingDragOutItems.append(desc)
         }
         if let ev = lastDragEvent {
-            let local = convert(ev.locationInWindow, from: nil)
-            if shouldHandOffToLocalDragOut(at: local) {
-                beginNativeLocalDragOut(with: pendingDragOutItems, event: ev)
+            let eventLocal = convert(ev.locationInWindow, from: nil)
+            let liveLocal: NSPoint? = window.flatMap { win in
+                win.isVisible ? convert(win.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil) : nil
+            }
+            if shouldHandOffToLocalDragOut(at: eventLocal) {
+                beginNativeLocalDragOut(with: pendingDragOutItems, event: ev, anchorLocalPoint: eventLocal)
+            } else if let liveLocal, shouldHandOffToLocalDragOut(at: liveLocal) {
+                beginNativeLocalDragOut(with: pendingDragOutItems, event: ev, anchorLocalPoint: liveLocal)
+            } else {
+                showOrUpdateInWindowDragPreview(at: eventLocal)
             }
         }
         return true
     }
 
-    private func beginNativeLocalDragOut(with descriptors: [DragOutItemDescriptor], event: NSEvent) {
+    private func beginNativeLocalDragOut(
+        with descriptors: [DragOutItemDescriptor],
+        event: NSEvent,
+        anchorLocalPoint: NSPoint? = nil
+    ) {
         guard !didStartLocalDragOut, !descriptors.isEmpty else { return }
-        let localPt = convert(event.locationInWindow, from: nil)
+        hideInWindowDragPreview()
+        let localPt = anchorLocalPoint ?? convert(event.locationInWindow, from: nil)
         var dragItems: [NSDraggingItem] = []
         var claimedIDs: [String] = []
         for (idx, desc) in descriptors.enumerated() {
@@ -2205,6 +2258,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         activeDraggedOutBlobIDs.removeAll()
         didStartLocalDragOut = false
         lastDragEvent = nil
+        hideInWindowDragPreview()
         pendingDragOutItems.removeAll()
         DragOutTransferCoordinator.shared.noteDraggingSessionEnded(blobIDs: finishedIDs, operation: operation)
     }
@@ -3070,6 +3124,100 @@ private final class ScaleHUDView: NSView {
     func update(scale: CGFloat) {
         let pct = max(10, Int((scale * 100).rounded()))
         label.stringValue = "\(pct)%"
+    }
+}
+
+/// Click-through floating file preview rendered under the pointer while dragging a remote file inside a
+/// single-window Coherence stream (where ScreenCaptureKit omits macOS `CoreDrag`'s system-level drag overlay),
+/// giving immediate native-feeling visual movement before handing off to `NSDraggingSession` at the window edge.
+@MainActor
+private final class InWindowDragPreviewView: NSView {
+    private let iconView = NSImageView()
+    private let countBadge = NSTextField(labelWithString: "")
+    private let pill = NSView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private var lastSignature: String = ""
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 164, height: 68))
+        wantsLayer = true
+        alphaValue = 0.92
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.28
+        layer?.shadowRadius = 6
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        addSubview(iconView)
+
+        countBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+        countBadge.textColor = .white
+        countBadge.alignment = .center
+        countBadge.wantsLayer = true
+        countBadge.layer?.backgroundColor = NSColor.systemRed.cgColor
+        countBadge.layer?.cornerRadius = 9
+        countBadge.isHidden = true
+        addSubview(countBadge)
+
+        pill.wantsLayer = true
+        pill.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 0.86).cgColor
+        pill.layer?.cornerRadius = 8
+        pill.layer?.borderWidth = 0.5
+        pill.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        addSubview(pill)
+
+        nameLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        nameLabel.textColor = .white
+        nameLabel.alignment = .center
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        pill.addSubview(nameLabel)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func configure(items: [DragOutItemDescriptor]) {
+        guard let first = items.first else { return }
+        let sig = "\(first.filename)::\(items.count)"
+        guard sig != lastSignature else { return }
+        lastSignature = sig
+
+        let icon = DragOutTransferCoordinator.iconForFilename(first.filename)
+        icon.size = NSSize(width: 42, height: 42)
+        iconView.image = icon
+        nameLabel.stringValue = first.filename
+
+        if items.count > 1 {
+            countBadge.stringValue = "\(items.count)"
+            countBadge.isHidden = false
+        } else {
+            countBadge.isHidden = true
+        }
+
+        let textW = ceil(nameLabel.intrinsicContentSize.width)
+        let pillW = min(max(64, textW + 16), 172)
+        let viewW = max(68, pillW + 8)
+        let viewH: CGFloat = 68
+        setFrameSize(NSSize(width: viewW, height: viewH))
+
+        iconView.frame = NSRect(x: round((viewW - 42) / 2), y: 22, width: 42, height: 42)
+        let badgeW = max(18, ceil(countBadge.intrinsicContentSize.width) + 8)
+        countBadge.frame = NSRect(x: iconView.frame.maxX - 8, y: iconView.frame.maxY - 12, width: badgeW, height: 18)
+        pill.frame = NSRect(x: round((viewW - pillW) / 2), y: 2, width: pillW, height: 18)
+        nameLabel.frame = NSRect(x: 6, y: 1, width: pillW - 12, height: 15)
+    }
+
+    func updatePosition(at cursorLocal: NSPoint) {
+        let sz = frame.size
+        // Keep the 42x42 file icon centered directly under the pointer tip (`cursorLocal`).
+        let origin = NSPoint(
+            x: round(cursorLocal.x - sz.width / 2),
+            y: round(cursorLocal.y - 43)
+        )
+        setFrameOrigin(origin)
     }
 }
 
