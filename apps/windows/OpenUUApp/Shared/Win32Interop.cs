@@ -307,6 +307,18 @@ public static class Win32Interop
     internal static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
     [DllImport("user32.dll")]
+    internal static extern IntPtr GetKeyboardLayout(uint idThread);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern short VkKeyScanExW(char ch, IntPtr dwhkl);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern short VkKeyScanW(char ch);
+
+    [DllImport("user32.dll")]
+    internal static extern short GetKeyState(int nVirtKey);
+
+    [DllImport("user32.dll")]
     internal static extern bool GetCursorPos(out POINT lpPoint);
 
     [DllImport("user32.dll")]

@@ -23,6 +23,7 @@ public sealed class InputInjector : IDisposable
     private long _lastUipiWarnTickMs;
     private long _lastSecureDesktopWarnTickMs;
     private long _lastDesktopSyncTickMs;
+    private string _activeInputDesktopName = "Default";
     private string _lastCursorKind = "";
     private long _clickInspectGen;
     private bool _isHostCursorRestored;
@@ -349,7 +350,8 @@ public sealed class InputInjector : IDisposable
                 string? text = msg.Text;
                 if (string.IsNullOrEmpty(text)) return;
                 ActivateWindowForInput(hwnd, isPopup);
-                SendUnicodeString(text);
+                uint sent = SendUnicodeString(text);
+                OpenUULogger.Shared.Debug("INPUT", $"Injected window text_commit (win={msg.WindowId ?? 0}, chars={text.Length}, events_sent={sent})");
                 OnDebugLog?.Invoke(L10n.F("host.input_text", text));
                 break;
             }
@@ -493,11 +495,30 @@ public sealed class InputInjector : IDisposable
             case "text_commit":
             {
                 if (!string.IsNullOrEmpty(msg.Text))
-                    SendUnicodeString(msg.Text);
+                {
+                    if (IsOnSecureDesktop)
+                    {
+                        uint sent = SendTextOnSecureDesktop(msg.Text, out int hwCount, out int uniCount);
+                        OpenUULogger.Shared.Debug(
+                            "INPUT",
+                            $"Injected text_commit on '{_activeInputDesktopName}' (chars={msg.Text.Length}, hw_keys={hwCount}, unicode_fallback={uniCount}, events_sent={sent})");
+                    }
+                    else
+                    {
+                        uint sent = SendUnicodeString(msg.Text);
+                        OpenUULogger.Shared.Debug(
+                            "INPUT",
+                            $"Injected text_commit on 'Default' (chars={msg.Text.Length}, events_sent={sent})");
+                    }
+                }
                 break;
             }
         }
     }
+
+    private bool IsOnSecureDesktop =>
+        !string.IsNullOrEmpty(_activeInputDesktopName) &&
+        !string.Equals(_activeInputDesktopName, "Default", StringComparison.OrdinalIgnoreCase);
 
     private int EnsureInputThreadSyncedToDesktop(bool forceNow)
     {
@@ -506,6 +527,10 @@ public sealed class InputInjector : IDisposable
             return 1;
         _lastDesktopSyncTickMs = now;
         int rc = Win32Interop.SyncCurrentThreadToInputDesktop(out string deskName);
+        if (!string.IsNullOrEmpty(deskName))
+        {
+            _activeInputDesktopName = deskName;
+        }
         if (rc == 2)
         {
             OpenUULogger.Shared.Info("INPUT", $"Input worker switched thread desktop to '{deskName}'");
@@ -918,40 +943,219 @@ public sealed class InputInjector : IDisposable
         };
     }
 
-    private static void SendUnicodeString(string text)
+    private static uint SendUnicodeString(string text)
     {
         var inputs = new Win32Interop.INPUT[text.Length * 2];
         for (int i = 0; i < text.Length; i++)
         {
             ushort ch = text[i];
-            inputs[i * 2] = new Win32Interop.INPUT
-            {
-                type = Win32Interop.INPUT_KEYBOARD,
-                U = new Win32Interop.InputUnion
-                {
-                    ki = new Win32Interop.KEYBDINPUT
-                    {
-                        wVk = 0,
-                        wScan = ch,
-                        dwFlags = Win32Interop.KEYEVENTF_UNICODE
-                    }
-                }
-            };
-            inputs[i * 2 + 1] = new Win32Interop.INPUT
-            {
-                type = Win32Interop.INPUT_KEYBOARD,
-                U = new Win32Interop.InputUnion
-                {
-                    ki = new Win32Interop.KEYBDINPUT
-                    {
-                        wVk = 0,
-                        wScan = ch,
-                        dwFlags = Win32Interop.KEYEVENTF_UNICODE | Win32Interop.KEYEVENTF_KEYUP
-                    }
-                }
-            };
+            inputs[i * 2] = MakeUnicodeUnitInput(ch, isKeyUp: false);
+            inputs[i * 2 + 1] = MakeUnicodeUnitInput(ch, isKeyUp: true);
         }
-        Win32Interop.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32Interop.INPUT>());
+        return Win32Interop.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32Interop.INPUT>());
+    }
+
+    private static Win32Interop.INPUT MakeUnicodeUnitInput(ushort ch, bool isKeyUp)
+    {
+        return new Win32Interop.INPUT
+        {
+            type = Win32Interop.INPUT_KEYBOARD,
+            U = new Win32Interop.InputUnion
+            {
+                ki = new Win32Interop.KEYBDINPUT
+                {
+                    wVk = 0,
+                    wScan = ch,
+                    dwFlags = isKeyUp
+                        ? (Win32Interop.KEYEVENTF_UNICODE | Win32Interop.KEYEVENTF_KEYUP)
+                        : Win32Interop.KEYEVENTF_UNICODE
+                }
+            }
+        };
+    }
+
+    /// <summary>
+    /// Windows Lock Screen (<c>WinSta0\Winlogon</c> / <c>LogonUI.exe</c> PIN &amp; password boxes) ignores
+    /// <c>KEYEVENTF_UNICODE</c> (<c>VK_PACKET</c>). Translate printable characters to hardware virtual-key +
+    /// scan-code strokes against the foreground credential UI keyboard layout, falling back to Unicode only
+    /// for characters absent from the layout.
+    /// </summary>
+    private static uint SendTextOnSecureDesktop(string text, out int hardwareCharCount, out int unicodeFallbackCount)
+    {
+        hardwareCharCount = 0;
+        unicodeFallbackCount = 0;
+
+        IntPtr hkl = IntPtr.Zero;
+        IntPtr fg = Win32Interop.GetForegroundWindow();
+        if (fg != IntPtr.Zero)
+        {
+            uint fgTid = Win32Interop.GetWindowThreadProcessId(fg, out _);
+            if (fgTid != 0)
+                hkl = Win32Interop.GetKeyboardLayout(fgTid);
+        }
+
+        bool capsLockToggled = (Win32Interop.GetKeyState(0x14 /* VK_CAPITAL */) & 0x0001) != 0;
+        var inputs = new List<Win32Interop.INPUT>(text.Length * 4);
+
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (ch == '\r' || ch == '\n')
+            {
+                if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+                    i++;
+                inputs.Add(MakeVkInput(0x0D /* VK_RETURN */, isDown: true));
+                inputs.Add(MakeVkInput(0x0D /* VK_RETURN */, isDown: false));
+                hardwareCharCount++;
+                continue;
+            }
+
+            if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+            {
+                ushort hi = ch;
+                ushort lo = text[++i];
+                inputs.Add(MakeUnicodeUnitInput(hi, isKeyUp: false));
+                inputs.Add(MakeUnicodeUnitInput(lo, isKeyUp: false));
+                inputs.Add(MakeUnicodeUnitInput(hi, isKeyUp: true));
+                inputs.Add(MakeUnicodeUnitInput(lo, isKeyUp: true));
+                unicodeFallbackCount++;
+                continue;
+            }
+
+            if (TryMapCharToHardwareVk(ch, hkl, capsLockToggled, out ushort vk, out bool needShift, out bool needCtrl, out bool needAlt))
+            {
+                if (needCtrl) inputs.Add(MakeVkInput(0x11 /* VK_CONTROL */, isDown: true));
+                if (needAlt) inputs.Add(MakeVkInput(0x12 /* VK_MENU */, isDown: true));
+                if (needShift) inputs.Add(MakeVkInput(0x10 /* VK_SHIFT */, isDown: true));
+
+                inputs.Add(MakeVkInput(vk, isDown: true));
+                inputs.Add(MakeVkInput(vk, isDown: false));
+
+                if (needShift) inputs.Add(MakeVkInput(0x10 /* VK_SHIFT */, isDown: false));
+                if (needAlt) inputs.Add(MakeVkInput(0x12 /* VK_MENU */, isDown: false));
+                if (needCtrl) inputs.Add(MakeVkInput(0x11 /* VK_CONTROL */, isDown: false));
+                hardwareCharCount++;
+            }
+            else
+            {
+                inputs.Add(MakeUnicodeUnitInput(ch, isKeyUp: false));
+                inputs.Add(MakeUnicodeUnitInput(ch, isKeyUp: true));
+                unicodeFallbackCount++;
+            }
+        }
+
+        if (inputs.Count == 0)
+            return 0;
+
+        return Win32Interop.SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<Win32Interop.INPUT>());
+    }
+
+    private static bool TryMapCharToHardwareVk(
+        char ch,
+        IntPtr hkl,
+        bool capsLockToggled,
+        out ushort vk,
+        out bool needShift,
+        out bool needCtrl,
+        out bool needAlt)
+    {
+        vk = 0;
+        needShift = false;
+        needCtrl = false;
+        needAlt = false;
+
+        short scan = -1;
+        if (hkl != IntPtr.Zero)
+            scan = Win32Interop.VkKeyScanExW(ch, hkl);
+        if (scan == -1)
+            scan = Win32Interop.VkKeyScanW(ch);
+
+        if (scan != -1)
+        {
+            byte low = (byte)(scan & 0xFF);
+            byte high = (byte)((scan >> 8) & 0xFF);
+            // Bits 0=Shift, 1=Ctrl, 2=Alt; ignore unsupported dead/Hankaku state bits (0xF8)
+            if (low != 0xFF && high != 0xFF && (high & 0xF8) == 0)
+            {
+                vk = low;
+                needShift = (high & 0x01) != 0;
+                needCtrl = (high & 0x02) != 0;
+                needAlt = (high & 0x04) != 0;
+                if (capsLockToggled && char.IsAsciiLetter(ch) && !needCtrl && !needAlt)
+                    needShift = !needShift;
+                return true;
+            }
+        }
+
+        if (TryMapAsciiToUsQwertyVk(ch, out vk, out needShift))
+        {
+            if (capsLockToggled && char.IsAsciiLetter(ch))
+                needShift = !needShift;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryMapAsciiToUsQwertyVk(char ch, out ushort vk, out bool needShift)
+    {
+        if (ch is >= 'a' and <= 'z')
+        {
+            vk = (ushort)('A' + (ch - 'a'));
+            needShift = false;
+            return true;
+        }
+        if (ch is >= 'A' and <= 'Z')
+        {
+            vk = ch;
+            needShift = true;
+            return true;
+        }
+        if (ch is >= '0' and <= '9')
+        {
+            vk = ch;
+            needShift = false;
+            return true;
+        }
+
+        (vk, needShift) = ch switch
+        {
+            ' ' => ((ushort)0x20, false),
+            '!' => ((ushort)0x31, true),
+            '@' => ((ushort)0x32, true),
+            '#' => ((ushort)0x33, true),
+            '$' => ((ushort)0x34, true),
+            '%' => ((ushort)0x35, true),
+            '^' => ((ushort)0x36, true),
+            '&' => ((ushort)0x37, true),
+            '*' => ((ushort)0x38, true),
+            '(' => ((ushort)0x39, true),
+            ')' => ((ushort)0x30, true),
+            '-' => ((ushort)0xBD, false),
+            '_' => ((ushort)0xBD, true),
+            '=' => ((ushort)0xBB, false),
+            '+' => ((ushort)0xBB, true),
+            '[' => ((ushort)0xDB, false),
+            '{' => ((ushort)0xDB, true),
+            ']' => ((ushort)0xDD, false),
+            '}' => ((ushort)0xDD, true),
+            '\\' => ((ushort)0xDC, false),
+            '|' => ((ushort)0xDC, true),
+            ';' => ((ushort)0xBA, false),
+            ':' => ((ushort)0xBA, true),
+            '\'' => ((ushort)0xDE, false),
+            '"' => ((ushort)0xDE, true),
+            ',' => ((ushort)0xBC, false),
+            '<' => ((ushort)0xBC, true),
+            '.' => ((ushort)0xBE, false),
+            '>' => ((ushort)0xBE, true),
+            '/' => ((ushort)0xBF, false),
+            '?' => ((ushort)0xBF, true),
+            '`' => ((ushort)0xC0, false),
+            '~' => ((ushort)0xC0, true),
+            _ => ((ushort)0, false)
+        };
+        return vk != 0;
     }
 
     private void SchedulePostClickCursorInspection()

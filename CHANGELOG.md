@@ -4,6 +4,42 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.14.0-exp.3] - 2027-01-01 (Beta Pre-release)
+
+### English
+
+**Beta update (`exp.3`) fixing two Windows keyboard typing regressions ([#109](https://github.com/onekb/OpenUU/issues/109)): restoring printable character & IME text commits on the Windows Controller (`ImeTextSink`), and fixing PIN / password typing on the Windows Host Lock Screen (`Winlogon` / `LogonUI.exe`) — alongside all `v0.14.0` Beta features (WeChat / remote-app file drag-out & live in-window drag follower, cloud direct-IP backup relays, native Remote File Manager folder drag-out/drop-in, key-hold auto-repeat, and `A → B → A` clipboard sync).**
+
+> **Important:** Please update **both the Controller and the Host** to `v0.14.0-exp.3` when controlling Windows devices so both the Controller-side `ImeTextSink` commit fix and Host-side `Winlogon` lock-screen hardware key injection take effect.
+
+#### What's New & Fixed in `v0.14.0-exp.3`
+- **Restore Printable Character & IME Typing on Windows Controller ([#109](https://github.com/onekb/OpenUU/issues/109), `ProxyWindow`).** Fixed a `v0.13.0` regression where `ImeTextSink` (WPF `TextBox`) set `_isImeComposing = true` on `PreviewTextInputStart` even for direct English/number/punctuation keystrokes while marking `TextInputEvent` `Handled = true`, blocking both `OnSurfaceTextInput` and `OnImeTextSinkTextChanged` from emitting `text_commit`. `InteractiveSurface` now subscribes to `TextInputEvent` with `handledEventsToo: true`, advances `_imeSinkCommittedLen` in lockstep to prevent double commits with `TextChanged`, and safely clears `_isImeComposing` via generation-checked deferred checks when IME composition is canceled (`Esc` / `Backspace`) while preserving `Win+H` / TSF voice dictation.
+- **Fix PIN & Password Typing on Windows Lock Screen (`Winlogon` / `LogonUI.exe`) ([#109](https://github.com/onekb/OpenUU/issues/109), `InputInjector`, `Win32Interop`).** Windows Lock Screen credential inputs (`WinSta0\Winlogon`) ignore `KEYEVENTF_UNICODE` (`VK_PACKET`). When the Windows Host input worker is attached to a non-`Default` secure desktop (`Winlogon`), `text_commit` now translates printable characters to hardware virtual-key + scan-code strokes via `GetKeyboardLayout` + `VkKeyScanExW` / `VkKeyScanW` (with a full US-QWERTY ASCII fallback table and automatic `CapsLock` case compensation for letters), keeping `KEYEVENTF_UNICODE` on the `Default` desktop and adding redacted `[INPUT]` character-count diagnostics (never logging plaintext credentials).
+- **Windows E2E Real `ImeTextSink` Coverage (`App.xaml.cs`, `ProxyWindow`).** Updated `--e2e-autotest` to drive real WPF `TextComposition` lifecycles through `ImeTextSink` rather than bypassing UI input via FFI.
+
+#### `v0.14.0` Beta Feature Highlights (Carried Forward from `exp.1`–`exp.2`)
+- **WeChat / Remote-App File Drag-Out & Live In-Window Visual Follower (`exp.2`).** Instant `.drag` pasteboard probing on drag start across Single-Window and Full-Desktop modes, sub-pixel `< 0.5pt` drag remainder preservation, `file:///.file/id=...` reference resolution, and a click-through in-window file drag follower badge before border handoff.
+- **Cloud-Dispatched Direct-IP Backup Relays & Daily Side-by-Side Diff Prompt.** Multi-node backup relays supporting bare `IP` / `IP:port` endpoints, widened inline `[ Endpoint / Bare IP ]  [ Per-Node Auth Token ]` dual-box inputs across all platforms, first-launch silent auto-claim from `/v1/relay-pool`, and a custom side-by-side comparison dialog on 24-hour checks.
+- **Native Folder Drag-Out / Drop-In in Remote File Manager & Video-Aware Pacing.** Drag entire remote folders or files directly to macOS Finder / Desktop via `NSFilePromiseProvider` (or drop local folders into remote directories), paired with video-aware background upload pacing (`~3 Mbps` Relay, `24 Mbps` WAN Direct).
+- **Cross-Platform Key-Hold Auto-Repeat, Mobile Sticky Modifiers, `A → B → A` Clipboard Sync (#99) & macOS Mouse/WeChat 4.0 Fixes.** Continuous held-key repeat across platforms, preserved mobile sticky modifiers, active-clipboard origin tracking for `A → B → A` re-copy sync, Three-Finger Drag mouse release recovery, Qt 6 double-click coalescing, and WeChat 4.0 floating popover routing.
+
+### 简体中文
+
+**Beta 更新版（`exp.3`）：修复 Windows 端两处键盘打字失效问题（[#109](https://github.com/onekb/OpenUU/issues/109)）——恢复 Windows 控制端普通字符与输入法上屏提交（`ImeTextSink`），并修复 Windows 被控端在锁屏界面（`Winlogon` / `LogonUI.exe`）无法输入 PIN 与密码的问题；同时完整包含 `v0.14.0` Beta 全部新特性（微信/远程应用文件拖出与窗口内实时跟随预览、云端裸 IP 备用中继、远程文件管理器原生文件夹拖出/拖入、全平台长按连发与 `A → B → A` 双向剪贴板同步）。**
+
+> **升级提示：** 远控 Windows 设备时，请将**主控端与被控端同时更新至 `v0.14.0-exp.3`**，以使控制端普通字符提交通道修复与被控端锁屏硬件按键注入同时生效。
+
+#### `v0.14.0-exp.3` 核心修复与改进
+- **修复 Windows 控制端普通字符完全打不出字的问题（[#109](https://github.com/onekb/OpenUU/issues/109)，`ProxyWindow`）。** 修复 `v0.13.0` 引入透明 `ImeTextSink`（WPF `TextBox`）后，直接按英文/数字/标点也会触发 `PreviewTextInputStart` 置位 `_isImeComposing = true`，且 `TextBox` 内部消费 `TextInputEvent`（`Handled = true`）导致父级 `OnSurfaceTextInput` 与 `OnImeTextSinkTextChanged` 双双无法发出 `text_commit` 的问题。现通过 `handledEventsToo: true` 订阅最终上屏事件、同步推进 `_imeSinkCommittedLen` 严格防重，并针对 `Esc` / 退格删空取消拼音组合引入代数校验延迟解锁，同时完整保留中文/日韩输入法选词与 `Win+H` / 第三方 TSF 语音输入。
+- **修复 Windows 被控端锁屏界面（`Winlogon`）无法输入 PIN / 密码的问题（[#109](https://github.com/onekb/OpenUU/issues/109)，`InputInjector`、`Win32Interop`）。** 针对 Windows 锁屏安全桌面（`WinSta0\Winlogon` / `LogonUI.exe`）忽略 `KEYEVENTF_UNICODE`（`VK_PACKET`）的限制，当输入线程附着于非 `Default` 安全桌面时，自动结合前台线程键盘布局 `GetKeyboardLayout` + `VkKeyScanExW` / `VkKeyScanW`（含完整 US-QWERTY ASCII 兜底表）将字符转换为真实硬件虚拟键码与扫描码序列，自动补偿被控端 `CapsLock` 大小写状态（普通桌面仍保持 `KEYEVENTF_UNICODE`），并补充不记录任何明文字符的脱敏 `[INPUT]` 诊断日志。
+- **Windows E2E 自动化测试覆盖真实 `ImeTextSink` 路由（`App.xaml.cs`、`ProxyWindow`）。** `--e2e-autotest` 改为驱动真实 WPF `TextComposition` 穿过 `ImeTextSink`，防止 UI 输入路由回归。
+
+#### `v0.14.0` Beta 核心特性汇总（承接自 `exp.1`–`exp.2`）
+- **微信及远程应用文件拖出与窗口内实时“跟着走”预览（`exp.2`）。** 起拖即时探测 `.drag` 剪贴板（覆盖单窗口与整台桌面），保留 120Hz `< 0.5pt` 亚像素拖拽余数与 `file:///.file/id=...` 引用解析，并在越界移交本机访达/资源管理器前提供实时跟随光标的文件浮层。
+- **云端下发裸 IP 备用中继与每日双栏对比提醒。** 支持多备用中继与裸 `IP` / `IP:端口` 直连自动协商，全平台统一加宽 `[ 节点地址 / 裸 IP ]  [ 独立鉴权密钥 ]` 同行双框输入，首次自动申领云端 `/v1/relay-pool` 备用节点，每 24 小时变更时弹出双栏对比面板。
+- **远程文件管理器原生文件夹拖出 / 拖入与视频优先流控。** macOS 远程文件管理器支持直接将整个远端文件夹或文件拖出到桌面/访达，或将本地文件夹递归拖入上传，并在活跃远控视频流下自动对后台大文件平滑限速（中继 `~3 Mbps`、公网直连 `24 Mbps`）。
+- **全平台长按连发、移动端修饰键保持、`A → B → A` 剪贴板同步（#99）与 macOS 交互修复。** 补齐多平台长按连发与粘滞修饰键保持，修复 `A → B → A` 重复复制同步与 Win32 原子剪贴板读写，适配三指拖移释放恢复、Qt 6 双击锚定及微信 4.0 浮窗悬停点击。
+
 ## [v0.14.0-exp.2] - 2026-12-30 (Beta Pre-release)
 
 ### English

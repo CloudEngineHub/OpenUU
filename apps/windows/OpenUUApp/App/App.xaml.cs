@@ -665,7 +665,11 @@ public partial class OpenUUApplication : System.Windows.Application
         sess.Bridge.SendMouse(activeWinId, 240f, 160f, type: 2, button: 1, clickCount: 1, modifiers: 0);
 
         sess.Bridge.SendScroll(activeWinId, 200f, 200f, 0f, -3f, isContinuous: false, modifiers: 0);
-        sess.Bridge.SendTextCommit(activeWinId, "你好，OpenUU Windows 端！");
+        var e2eProxy = Windows.OfType<ProxyWindow>().FirstOrDefault(w => !w.IsFloatingPopover);
+        if (e2eProxy == null || !e2eProxy.SimulateTextCompositionForE2E("你好，OpenUU Windows 端！"))
+        {
+            sess.Bridge.SendTextCommit(activeWinId, "你好，OpenUU Windows 端！");
+        }
         sess.Bridge.SendKey(activeWinId, 8 /* C */, isDown: true, isRepeat: false, modifiers: KeyCodeMapper.ModCmd);
         sess.Bridge.SendKey(activeWinId, 8 /* C */, isDown: false, isRepeat: false, modifiers: KeyCodeMapper.ModCmd);
         sess.Bridge.SendClipboardText("win-e2e-clip-hash-1", "Hello from Windows E2E");

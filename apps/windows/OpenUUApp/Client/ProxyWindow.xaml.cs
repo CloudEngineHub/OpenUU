@@ -89,6 +89,7 @@ public partial class ProxyWindow : Window
     private bool _isDraggingFromDetachedBar;
     private CapsuleMaximizeSnapshot? _capsuleMaximizeSnapshot;
     private bool _isImeComposing;
+    private long _imeCompositionGen;
     private bool _suppressImeSinkTextChanged;
     private bool _imeSinkClearScheduled;
     private int _imeSinkCommittedLen;
@@ -299,6 +300,7 @@ public partial class ProxyWindow : Window
         {
             if (!InteractiveSurface.IsKeyboardFocusWithin)
             {
+                _imeCompositionGen++;
                 _isImeComposing = false;
                 ReleaseAllTrackedKeys();
             }
@@ -310,7 +312,12 @@ public partial class ProxyWindow : Window
         };
         TextCompositionManager.AddPreviewTextInputStartHandler(ImeTextSink, OnImePreviewTextInputStart);
         TextCompositionManager.AddPreviewTextInputUpdateHandler(ImeTextSink, OnImePreviewTextInputUpdate);
-        TextCompositionManager.AddTextInputHandler(InteractiveSurface, OnSurfaceTextInput);
+        // Listen with handledEventsToo: true because ImeTextSink (WPF TextBox) marks TextInputEvent Handled = true
+        // inside TextEditor.OnTextInput after inserting committed text into its internal TextContainer.
+        InteractiveSurface.AddHandler(
+            TextCompositionManager.TextInputEvent,
+            new TextCompositionEventHandler(OnSurfaceTextInput),
+            handledEventsToo: true);
 
         DragEnter += OnWindowDragEnter;
         DragOver += OnWindowDragOver;
@@ -1473,17 +1480,35 @@ public partial class ProxyWindow : Window
 
     private void OnImePreviewTextInputStart(object sender, TextCompositionEventArgs e)
     {
+        _imeCompositionGen++;
         _isImeComposing = true;
     }
 
     private void OnImePreviewTextInputUpdate(object sender, TextCompositionEventArgs e)
     {
-        bool wasComposing = _isImeComposing;
-        _isImeComposing = !string.IsNullOrEmpty(e.TextComposition?.CompositionText);
-        if (wasComposing && !_isImeComposing)
+        bool hasComp = !string.IsNullOrEmpty(e.TextComposition?.CompositionText);
+        if (hasComp)
         {
-            Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(FlushImeSinkIfNeeded));
+            _imeCompositionGen++;
+            _isImeComposing = true;
         }
+        else if (_isImeComposing)
+        {
+            // Defer clearing _isImeComposing until the current TSF composition update/end turn finishes,
+            // so an immediately following TextChanged + TextInput commit never double-sends.
+            ScheduleImeCompositionEndCheck(_imeCompositionGen);
+        }
+    }
+
+    private void ScheduleImeCompositionEndCheck(long gen)
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (!_isImeComposing || gen != _imeCompositionGen)
+                return;
+            _isImeComposing = false;
+            FlushImeSinkIfNeeded();
+        }));
     }
 
     private void FlushImeSinkIfNeeded()
@@ -1491,19 +1516,30 @@ public partial class ProxyWindow : Window
         if (_suppressImeSinkTextChanged || _isImeComposing || _currentWindowId == 0)
             return;
         string raw = ImeTextSink.Text ?? string.Empty;
-        if (raw.Length > _imeSinkCommittedLen)
+        if (raw.Length < _imeSinkCommittedLen)
+        {
+            _imeSinkCommittedLen = raw.Length;
+        }
+        else if (raw.Length > _imeSinkCommittedLen)
         {
             string delta = raw[_imeSinkCommittedLen..];
             _imeSinkCommittedLen = raw.Length;
             if (!string.IsNullOrEmpty(delta))
                 CommitTextWithNewlines(delta);
-            ScheduleImeSinkReset();
         }
+        if (raw.Length > 0)
+            ScheduleImeSinkReset();
     }
 
     private void OnSurfaceTextInput(object sender, TextCompositionEventArgs e)
     {
+        _imeCompositionGen++;
         _isImeComposing = false;
+        string currentSinkText = ImeTextSink.Text ?? string.Empty;
+        _imeSinkCommittedLen = currentSinkText.Length;
+        if (currentSinkText.Length > 0)
+            ScheduleImeSinkReset();
+
         if (_currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
             return;
 
@@ -1516,12 +1552,37 @@ public partial class ProxyWindow : Window
         }
     }
 
+    internal bool SimulateTextCompositionForE2E(string text)
+    {
+        if (_currentWindowId == 0 || string.IsNullOrEmpty(text))
+            return false;
+        FocusInputSurface();
+        var comp = new TextComposition(InputManager.Current, ImeTextSink, text, TextCompositionAutoComplete.Off);
+        TextCompositionManager.StartComposition(comp);
+        TextCompositionManager.CompleteComposition(comp);
+        return true;
+    }
+
     private void OnImeTextSinkTextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_suppressImeSinkTextChanged || _isImeComposing || _currentWindowId == 0)
+        if (_suppressImeSinkTextChanged)
             return;
 
         string raw = ImeTextSink.Text ?? string.Empty;
+        if (_isImeComposing)
+        {
+            // If all uncommitted pre-edit characters were erased/canceled (e.g. single-letter pinyin + Esc/Backspace
+            // where WPF may raise neither PreviewTextInputUpdate nor TextInput), release _isImeComposing on next Input tick.
+            if (raw.Length <= _imeSinkCommittedLen)
+            {
+                ScheduleImeCompositionEndCheck(_imeCompositionGen);
+            }
+            return;
+        }
+
+        if (_currentWindowId == 0)
+            return;
+
         if (raw.Length == 0)
         {
             _imeSinkCommittedLen = 0;
