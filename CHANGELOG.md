@@ -4,6 +4,40 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.14.0-exp.5] - 2027-01-01 (Beta Pre-release)
+
+### English
+
+**Beta update (`exp.5`) resolving two remaining Full-Desktop window-dragging blockers discovered over real WAN Relay sessions: (1) Host-side WAN/relay packet-burst race between `mouseDown` and `mouseDragged` that caused Electron / Chromium / custom-titlebar windows (ChatGPT, VS Code, Chrome, Antigravity) to miss `SLSDragWindowRelativeToMouse` drag initiation, and (2) Controller-side top `HoverTitlebarView` overlap that covered top-aligned remote window titlebars (`Y = 30..64`) and the remote macOS Menu Bar — alongside all `v0.14.0` Beta features.**
+
+> **Important:** Please update **both the Host and the Controller** to `v0.14.0-exp.5` so both the Host-side WAN-burst drag-initiation pacing and the Controller-side unobstructed Full-Desktop top control bar take effect.
+
+#### What's New & Fixed in `v0.14.0-exp.5`
+- **Fix WAN / Relay Burst Window Drag Initiation on macOS & Windows Hosts (`InputInjector.swift`, `InputInjector.cs`).** Over `wan_relay` links (and whenever `mouseDown` blocks `injectQueue` briefly for cursor pinning), `mouseDown` (`type == 1`) and the initial batch of 120 Hz `mouseDragged` (`type == 3`) packets arrive `< 0.05 ms` apart. Previously, `InputInjector` enforced a runloop settle interval only before `mouseUp` (`type == 2`), posting `mouseDragged` deltas `0.02 ms` after `mouseDown` — before the target app's main runloop (especially Electron / Chromium `-webkit-app-region: drag` and `.fullSizeContentView` apps calling `-[NSWindow performWindowDragWithEvent:]` → `SLSDragWindowRelativeToMouse`) could wake up and attach the server-side window drag, resulting in `(0, 0)` or truncated movement. `InputInjector` now enforces a `22 ms` (`20 ms` on Windows) post-`mouseDown` drag-initiation settle before the first `mouseDragged` event, paces the first 3 drag-hysteresis ticks (`6 ms`), pins `WindowServer`'s hardware cursor unconditionally on `clickCount == 1` presses, and populates monotonic `CGEvent.timestamp` and `mouseEventPressure` fields on all injected mouse events.
+- **Prevent Controller Top Hover Bar from Hijacking Remote Titlebar Drags in Full-Desktop Mode (`ProxyWindowController.swift`, `ProxyWindow.xaml.cs`).** In Full-Desktop mode (`0x7FFFFF00`), the top `0..64 pt` of the remote desktop contains the remote macOS Menu Bar (`Y = 0..30`) and the titlebars of all maximized / top-aligned remote windows (`Y = 30..64`). Previously, the local `HoverTitlebarView` / `HoverTitlebarPill` defaulted to docked-inside and popped up across `396..540 pt` whenever the pointer entered the top `34 pt` of the canvas (`remote Y = 0..68` on scaled laptop displays), intercepting drags and double-clicks intended for remote windows. Full-Desktop proxy windows now default their control bar to **detached above the viewport** (`openuu.fullDesktopTitlebarDetached` / `FullDesktopTitlebarDetached`, reserving top work-area clearance automatically); even if manually docked inside, Full-Desktop mode now uses a `4 pt` top-edge peek trigger so hovering remote window titlebars at `Y = 30..64` never pops up the local bar.
+
+#### `v0.14.0` Beta Feature Highlights (Carried Forward from `exp.1`–`exp.4`)
+- **HID Mouse Event Source, Titlebar Double-Click Zoom & Live Full-Desktop Cursor Sync (`exp.4`).** Dedicated `.hidSystemState` mouse `CGEventSource` with paired `mouseEventNumber` across `down → drag → up`, live Full-Desktop hover cursor sync without post-click snap-back, and localized macOS system overlay filtering (`"程序坞"` / `"通知中心"` / `"控制中心"`).
+- **Windows Controller Typing & Lock-Screen (`Winlogon`) PIN/Password Input (`exp.3`, [#109](https://github.com/onekb/OpenUU/issues/109)).** Restored printable character & IME commits through `ImeTextSink` on Windows Controllers and added hardware VK/scancode credential typing on Windows `Winlogon` Lock Screens.
+- **WeChat / Remote-App File Drag-Out & Live In-Window Visual Follower (`exp.2`).** Instant `.drag` pasteboard probing on drag start, sub-pixel `< 0.5pt` drag remainder preservation, `file:///.file/id=...` reference resolution, and a click-through in-window file drag follower badge before border handoff.
+- **Cloud-Dispatched Direct-IP Backup Relays, Native Folder Drag-Out / Drop-In, Key-Hold Auto-Repeat & `A → B → A` Clipboard Sync (`exp.1`, #99).** Multi-node bare-IP backup relays with 24h diff dialog, native Remote File Manager folder drag-out/drop-in, cross-platform held-key auto-repeat, and `A → B → A` clipboard origin tracking.
+
+### 简体中文
+
+**Beta 更新版（`exp.5`）：彻底解决广域网中继（`wan_relay`）全屏远程（整台电脑桌面）场景下仍无法拖动窗口的两处深层根因——（1）被控端在网络突发包（Burst）下 `mouseDown` 与首批 `mouseDragged` 间隔 `< 0.05ms`，导致 Electron / Chromium / 自定义标题栏窗口（如 ChatGPT、VS Code、Chrome、Antigravity 等）来不及在主线程挂载 `SLSDragWindowRelativeToMouse` 窗口拖拽会话；（2）主控端全屏桌面窗口顶部悬浮控制条（`HoverTitlebarView`）在顶部 `34pt`（缩放后对应远端 `Y = 0..68`）自动弹出，遮挡并劫持了远端置顶/最大化窗口标题栏（`Y = 30..64`）与远端菜单栏的拖拽及双击；并完整包含 `v0.14.0` Beta 全部新特性。**
+
+> **升级提示：** 请将**主控端与被控端同时更新至 `v0.14.0-exp.5`**，以使被控端广域网突发拖拽起拖时序保护与主控端全屏顶部控制条默认外置防遮挡同时生效。
+
+#### `v0.14.0-exp.5` 核心修复与改进
+- **修复广域网中继突发包下 Electron / 自定义标题栏及普通窗口起拖失效（macOS & Windows 被控端，`InputInjector.swift`、`InputInjector.cs`）。** 在 `wan_relay` 中继链路下，`mouseDown`（`type == 1`）与紧随其后的多帧 120Hz `mouseDragged`（`type == 3`）常在同一网络突发包内连续到达 `injectQueue`（间隔 `< 0.05ms`）。此前 `InputInjector` 仅在 `mouseUp` 前保证了一帧事件循环间隔，而未对首帧 `mouseDragged` 做起拖保护，导致目标应用主线程尚未处理 `mouseDown` 并调用 `-[NSWindow performWindowDragWithEvent:]` / `SLSDragWindowRelativeToMouse` 时，后续拖拽位移已被提前消费完毕（表现为窗口完全不动或仅移动一小段）。现对按下后的首帧 `mouseDragged` 强制保留 `22ms`（Windows 为 `20ms`）起拖建立窗口、对前 3 步起拖阈值帧保持 `6ms` 最小步进，在单次按下（`clickCount == 1`）时无条件精确锚定硬件光标像素位置，并为所有注入鼠标事件补齐单调递增的系统运行时间 `CGEvent.timestamp` 与 `mouseEventPressure` 压力字段。
+- **消除主控端顶部悬浮控制条对远端置顶窗口标题栏与菜单栏的遮挡劫持（macOS & Windows 主控端，`ProxyWindowController.swift`、`ProxyWindow.xaml.cs`）。** 全屏桌面模式（`0x7FFFFF00`）下，远端屏幕顶部 `0..64pt` 分布着远端系统菜单栏（`Y = 0..30`）以及所有置顶/最大化窗口的标题栏（`Y = 30..64`）。此前本地悬浮控制条默认内嵌在画面顶部 `34pt` 触发区（在笔记本缩放窗口下覆盖远端 `Y = 0..68` 中央 `396..540pt` 区域），鼠标移至远端窗口标题栏准备拖动或双击时会自动弹出本地控制条并劫持点击去拖动本地窗口。现将全屏桌面模式的控制条默认设为**外置悬浮于画面上方**（`openuu.fullDesktopTitlebarDetached` / `FullDesktopTitlebarDetached`，自动预留顶部安全区）；即使手动切换回内嵌模式，也将触发区收窄为屏幕最顶端 `4pt` 贴边唤出，正常指向远端 `Y = 30..64` 窗口标题栏时绝不再误弹遮挡。
+
+#### `v0.14.0` Beta 核心特性汇总（承接自 `exp.1`–`exp.4`）
+- **HID 鼠标事件源配对、双击标题栏放大与全屏实时光标同步（`exp.4`）。** 独立 `.hidSystemState` 鼠标事件源与成对 `mouseEventNumber`，全屏悬停光标实时同步且点击后不回弹，兼容中文 macOS `"程序坞"` / `"通知中心"` / `"控制中心"` 透明层过滤。
+- **Windows 控制端打字与被控端锁屏（`Winlogon`）PIN / 密码输入修复（`exp.3`，[#109](https://github.com/onekb/OpenUU/issues/109)）。** 修复 Windows 控制端 `ImeTextSink` 普通字符与输入法上屏提交，并支持在 Windows `Winlogon` 锁屏界面通过硬件虚拟键码/扫描码输入 PIN 与密码。
+- **微信及远程应用文件拖出与窗口内实时“跟着走”预览（`exp.2`）。** 起拖即时探测 `.drag` 剪贴板，保留 120Hz `< 0.5pt` 亚像素拖拽余数与 `file:///.file/id=...` 引用解析，并在单窗口越界移交本机访达/资源管理器前提供实时跟随光标的文件浮层。
+- **云端下发裸 IP 备用中继、远程文件管理器原生文件夹拖出 / 拖入、长按连发与 `A → B → A` 剪贴板同步（`exp.1`，#99）。** 支持多备用中继与裸 IP 直连协商及 24 小时双栏对比面板、远端文件夹直拖访达、全平台长按连发以及 `A → B → A` 重复复制同步。
+
 ## [v0.14.0-exp.4] - 2027-01-01 (Beta Pre-release)
 
 ### English

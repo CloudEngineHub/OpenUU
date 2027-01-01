@@ -65,6 +65,7 @@ public partial class ProxyWindow : Window
     private const int WMSZ_BOTTOMRIGHT = 8;
     private const string DetachedBarRegPath = @"Software\OpenUU";
     private const string DetachedBarRegValue = "ProxyTitlebarDetached";
+    private const string FullDesktopDetachedBarRegValue = "FullDesktopTitlebarDetached";
     private const double DetachedBarHeight = 30.0;
     private const double DetachedBarGap = 6.0;
     private const double DetachedBarTopReserve = DetachedBarHeight + DetachedBarGap + 4.0;
@@ -715,14 +716,30 @@ public partial class ProxyWindow : Window
 
     public void SyncRemoteFrameSize(uint windowId, ushort reportedWidth, ushort reportedHeight)
     {
-        if (_currentWindowId != windowId)
+        bool windowIdChanged = _currentWindowId != windowId;
+        bool isDesktop = windowId == MultiWindowCaptureManager.FullDesktopWindowId;
+        if (windowIdChanged)
         {
             ReleaseAllTrackedKeys();
             _currentWindowId = windowId;
             _proportionalScaleFactor = null;
             _capsuleMaximizeSnapshot = null;
+            bool nextDetached = !IsFloatingPopover && LoadDetachedBarPreference(isDesktop);
+            if (nextDetached != _isTitlebarDetached)
+            {
+                _isTitlebarDetached = nextDetached;
+                if (nextDetached)
+                {
+                    HoverTitlebarPill.Visibility = Visibility.Collapsed;
+                    EnsureDetachedBarAttached();
+                    RepositionDetachedBar();
+                }
+                else
+                {
+                    TeardownDetachedBar();
+                }
+            }
         }
-        bool isDesktop = windowId == MultiWindowCaptureManager.FullDesktopWindowId;
         bool showWinKeys = isDesktop && string.Equals(_remoteHostOs, "windows", StringComparison.OrdinalIgnoreCase);
         CloseRemoteBtn.Visibility = isDesktop ? Visibility.Collapsed : Visibility.Visible;
         WinKeysBtn.Visibility = showWinKeys ? Visibility.Visible : Visibility.Collapsed;
@@ -748,7 +765,8 @@ public partial class ProxyWindow : Window
             {
                 var work = isInitialAutoSize ? SystemParameters.WorkArea : GetCurrentMonitorWorkAreaDip();
                 bool isCapsuleMaximized = !isInitialAutoSize && _capsuleMaximizeSnapshot.HasValue;
-                var effectiveWork = isCapsuleMaximized ? GetEffectiveMaximizeWorkArea(work) : work;
+                bool reserveDetachedTop = isCapsuleMaximized || _isTitlebarDetached;
+                var effectiveWork = reserveDetachedTop ? GetEffectiveMaximizeWorkArea(work) : work;
                 double maxW = isCapsuleMaximized ? effectiveWork.Width : Math.Max(320, work.Width - 12);
                 double maxH = isCapsuleMaximized ? effectiveWork.Height : Math.Max(240, work.Height - 12);
                 double activeScale = (!IsFloatingPopover && !isInitialAutoSize && _proportionalScaleFactor is double userScale)
@@ -1184,9 +1202,11 @@ public partial class ProxyWindow : Window
 
         if (!IsFloatingPopover && !_isTitlebarDetached)
         {
-            if (local.Y <= 34.0 && !_isLeftMouseDown)
+            bool isDesktop = _currentWindowId == MultiWindowCaptureManager.FullDesktopWindowId;
+            double revealTopPx = isDesktop ? 4.0 : 34.0;
+            if (local.Y <= revealTopPx && !_isLeftMouseDown)
                 HoverTitlebarPill.Visibility = Visibility.Visible;
-            else if (local.Y > 42.0 && !HoverTitlebarPill.IsMouseOver && !_isDraggingCapsuleMove && _openPillMenuCount == 0)
+            else if (local.Y > 38.0 && !HoverTitlebarPill.IsMouseOver && !_isDraggingCapsuleMove && _openPillMenuCount == 0)
                 HoverTitlebarPill.Visibility = Visibility.Collapsed;
         }
 
@@ -2092,25 +2112,31 @@ public partial class ProxyWindow : Window
         SetTitlebarDetached(true);
     }
 
-    private static bool LoadDetachedBarPreference()
+    private static bool LoadDetachedBarPreference(bool isFullDesktop = false)
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(DetachedBarRegPath, writable: false);
-            return key?.GetValue(DetachedBarRegValue) is int v && v != 0;
+            string regName = isFullDesktop ? FullDesktopDetachedBarRegValue : DetachedBarRegValue;
+            if (key?.GetValue(regName) is int v)
+                return v != 0;
+            return isFullDesktop;
         }
         catch
         {
-            return false;
+            return isFullDesktop;
         }
     }
 
-    private static void SaveDetachedBarPreference(bool detached)
+    private void SaveDetachedBarPreference(bool detached)
     {
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(DetachedBarRegPath, writable: true);
-            key?.SetValue(DetachedBarRegValue, detached ? 1 : 0, RegistryValueKind.DWord);
+            string regName = (_currentWindowId == MultiWindowCaptureManager.FullDesktopWindowId)
+                ? FullDesktopDetachedBarRegValue
+                : DetachedBarRegValue;
+            key?.SetValue(regName, detached ? 1 : 0, RegistryValueKind.DWord);
         }
         catch { }
     }

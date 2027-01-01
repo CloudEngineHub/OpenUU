@@ -19,6 +19,9 @@ public sealed class InputInjector : IDisposable
     private CancellationTokenSource? _restoreCursorCts;
     private long _restoreCursorGen;
     private bool _isRemoteButtonDown;
+    private long _lastMouseDownTickMs;
+    private long _lastMouseDragTickMs;
+    private int _activeDragStepCount;
     private long _lastHoverTickMs;
     private long _lastUipiWarnTickMs;
     private long _lastSecureDesktopWarnTickMs;
@@ -277,6 +280,8 @@ public sealed class InputInjector : IDisposable
                     _clickInspectGen++;
                     _isHostCursorRestored = false;
                     _isRemoteButtonDown = true;
+                    _activeDragStepCount = 0;
+                    _lastMouseDragTickMs = 0;
                     SaveHostCursorBeforeWarp();
                     ActivateWindowForInput(hwnd, isPopup);
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
@@ -285,17 +290,23 @@ public sealed class InputInjector : IDisposable
                         ? Win32Interop.MOUSEEVENTF_RIGHTDOWN
                         : (button == 2 ? Win32Interop.MOUSEEVENTF_MIDDLEDOWN : Win32Interop.MOUSEEVENTF_LEFTDOWN);
                     SendMouseAbsolute(px, py, downFlag, 0);
+                    _lastMouseDownTickMs = Environment.TickCount64;
                 }
                 else if (type == 3) // Drag
                 {
                     _clickInspectGen++;
                     _isHostCursorRestored = false;
                     CancelPendingHostCursorRestore();
+                    PaceMouseDragStepAfterPress();
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
+                    _lastMouseDragTickMs = Environment.TickCount64;
                 }
                 else if (type == 2) // Up
                 {
                     _isRemoteButtonDown = false;
+                    _activeDragStepCount = 0;
+                    _lastMouseDragTickMs = 0;
+                    EnforceMinClickHoldBeforeRelease();
                     uint upFlag = button == 1
                         ? Win32Interop.MOUSEEVENTF_RIGHTUP
                         : (button == 2 ? Win32Interop.MOUSEEVENTF_MIDDLEUP : Win32Interop.MOUSEEVENTF_LEFTUP);
@@ -431,13 +442,17 @@ public sealed class InputInjector : IDisposable
                 {
                     _clickInspectGen++;
                     _isHostCursorRestored = false;
+                    PaceMouseDragStepAfterPress();
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
+                    _lastMouseDragTickMs = Environment.TickCount64;
                 }
                 else if (type == 1)
                 {
                     _clickInspectGen++;
                     _isHostCursorRestored = false;
                     _isRemoteButtonDown = true;
+                    _activeDragStepCount = 0;
+                    _lastMouseDragTickMs = 0;
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
                     Thread.Sleep(8);
                     uint downFlag = button == 1
@@ -447,10 +462,14 @@ public sealed class InputInjector : IDisposable
                     {
                         WarnUipiBlocked(Win32Interop.GetForegroundWindow(), 0);
                     }
+                    _lastMouseDownTickMs = Environment.TickCount64;
                 }
                 else if (type == 2)
                 {
                     _isRemoteButtonDown = false;
+                    _activeDragStepCount = 0;
+                    _lastMouseDragTickMs = 0;
+                    EnforceMinClickHoldBeforeRelease();
                     uint upFlag = button == 1
                         ? Win32Interop.MOUSEEVENTF_RIGHTUP
                         : (button == 2 ? Win32Interop.MOUSEEVENTF_MIDDLEUP : Win32Interop.MOUSEEVENTF_LEFTUP);
@@ -771,6 +790,37 @@ public sealed class InputInjector : IDisposable
         if (Win32Interop.GetCursorPos(out var cur) && cur.X == screenX && cur.Y == screenY)
             return;
         SendMouseAbsolute(screenX, screenY, Win32Interop.MOUSEEVENTF_MOVE, 0);
+    }
+
+    private void PaceMouseDragStepAfterPress()
+    {
+        long nowMs = Environment.TickCount64;
+        if (_activeDragStepCount == 0)
+        {
+            long elapsedSinceDown = nowMs - _lastMouseDownTickMs;
+            if (elapsedSinceDown >= 0 && elapsedSinceDown < 20)
+            {
+                Thread.Sleep((int)(20 - elapsedSinceDown));
+            }
+        }
+        else if (_activeDragStepCount < 3)
+        {
+            long elapsedSinceDrag = nowMs - _lastMouseDragTickMs;
+            if (elapsedSinceDrag >= 0 && elapsedSinceDrag < 6)
+            {
+                Thread.Sleep((int)(6 - elapsedSinceDrag));
+            }
+        }
+        _activeDragStepCount++;
+    }
+
+    private void EnforceMinClickHoldBeforeRelease()
+    {
+        long elapsedSinceDown = Environment.TickCount64 - _lastMouseDownTickMs;
+        if (elapsedSinceDown >= 0 && elapsedSinceDown < 16)
+        {
+            Thread.Sleep((int)(16 - elapsedSinceDown));
+        }
     }
 
     private static uint SendMouseAbsolute(int screenX, int screenY, uint mouseFlags, int wheelDelta)

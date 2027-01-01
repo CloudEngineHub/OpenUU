@@ -96,7 +96,18 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         set { interactiveView.onTelemetrySnapshot = newValue }
     }
     private static let detachedBarPrefKey = "openuu.proxyTitlebarDetached"
+    private static let fullDesktopDetachedBarPrefKey = "openuu.fullDesktopTitlebarDetached"
     private static let captureSystemShortcutsPrefKey = "openuu.fullDesktopCaptureSystemShortcuts"
+
+    static func resolvedTitlebarDetachedPreference(isFullDesktop: Bool) -> Bool {
+        if isFullDesktop {
+            // In Full Desktop mode, the top 0..64pt of the remote screen contains the remote Menu Bar and the
+            // titlebars of maximized/top-aligned windows; default the local control bar to detached (above the
+            // viewport) unless the user explicitly docked it inside.
+            return (UserDefaults.standard.object(forKey: fullDesktopDetachedBarPrefKey) as? Bool) ?? true
+        }
+        return UserDefaults.standard.bool(forKey: detachedBarPrefKey)
+    }
     private static let detachedBarHeight: CGFloat = 28
     private static let detachedBarGap: CGFloat = 6
     private static let detachedBarTopReserve: CGFloat = detachedBarHeight + detachedBarGap + 4
@@ -231,7 +242,10 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         guard !isFloatingPopover else { return }
         isTitlebarDetached = detached
         if persist {
-            UserDefaults.standard.set(detached, forKey: Self.detachedBarPrefKey)
+            let key = (currentWindowID == MultiWindowCaptureManager.fullDesktopWindowID)
+                ? Self.fullDesktopDetachedBarPrefKey
+                : Self.detachedBarPrefKey
+            UserDefaults.standard.set(detached, forKey: key)
         }
         interactiveView.isHoverBarSuppressed = detached
         if detached {
@@ -967,6 +981,15 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         interactiveView.remoteWindowID = windowID
         detachedBarView?.setFullDesktopMode(windowID == MultiWindowCaptureManager.fullDesktopWindowID)
         if windowIDChanged {
+            let isDesktop = windowID == MultiWindowCaptureManager.fullDesktopWindowID
+            let nextDetached = !isFloatingPopover && Self.resolvedTitlebarDetachedPreference(isFullDesktop: isDesktop)
+            if nextDetached != isTitlebarDetached {
+                isTitlebarDetached = nextDetached
+                interactiveView.isHoverBarSuppressed = nextDetached
+                if !nextDetached {
+                    teardownDetachedBar()
+                }
+            }
             proportionalScaleFactor = nil
             capsuleMaximizeSnapshot = nil
             remoteSizeOscillationGuard.reset()
@@ -1015,7 +1038,8 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
                 } else {
                     let isCapsuleMaximized = capsuleMaximizeSnapshot != nil
                     let visible = (win.screen ?? NSScreen.main)?.visibleFrame
-                    let bounds = visible.map { isCapsuleMaximized ? effectiveMaximizeBounds(in: $0) : $0 }
+                    let reserveDetachedTop = isCapsuleMaximized || isTitlebarDetached
+                    let bounds = visible.map { reserveDetachedTop ? effectiveMaximizeBounds(in: $0) : $0 }
                     if let targetFrame = ProxyWindowResizePolicy.computeRemoteSyncFrame(
                         currentFrame: win.frame,
                         targetSize: targetSize,
@@ -1263,6 +1287,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private let reconnectOverlay = ReconnectLoadingOverlayView()
 
     var isShowingInWindowDragPreview: Bool { !inWindowDragPreview.isHidden }
+    var isShowingHoverBar: Bool { isHoverBarVisible }
     var inWindowDragPreviewCenter: NSPoint {
         NSPoint(x: inWindowDragPreview.frame.midX, y: inWindowDragPreview.frame.midY)
     }
@@ -1864,10 +1889,26 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         return mask
     }
 
+    private func shouldRevealHoverBar(at local: NSPoint) -> Bool {
+        guard !isFloatingPopover, !isHoverBarSuppressed, mousePresses.isEmpty else {
+            return false
+        }
+        let topDist = bounds.height - local.y
+        if remoteWindowID == MultiWindowCaptureManager.fullDesktopWindowID {
+            // When the user manually docks the hover bar inside Full Desktop mode, only trigger on a 4pt
+            // top-edge peek so hovering remote maximized window titlebars (remote Y = 30..64) never pops up
+            // the local HoverTitlebarView over the remote window being dragged or double-clicked.
+            if isHoverBarVisible {
+                return topDist <= 36 && hoverBar.frame.insetBy(dx: -12, dy: -8).contains(local)
+            }
+            return topDist >= -2 && topDist <= 4
+        }
+        return topDist <= 34
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
-        let nearTop = !isFloatingPopover && !isHoverBarSuppressed && (bounds.height - local.y) <= 34
-        setHoverBarVisible(nearTop)
+        setHoverBarVisible(shouldRevealHoverBar(at: local))
         updateDebugHUDDodge(for: local)
         guard remoteWindowID != 0 else { return }
         let (x, y) = remotePoint(from: event)
@@ -1936,6 +1977,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     private func forwardMouseDown(_ event: NSEvent, button: UInt32) {
         guard remoteWindowID != 0 else { return }
+        if isHoverBarVisible {
+            setHoverBarVisible(false)
+        }
         trailingHoverTask?.cancel()
         trailingHoverTask = nil
         pendingTrailingHover = nil

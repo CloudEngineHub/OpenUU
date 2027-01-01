@@ -41,6 +41,9 @@ final class InputInjector: @unchecked Sendable {
     private var nextMouseEventNumber: Int64 = 0
     private var activeMouseEventNumber: Int64 = 0
     private var lastMouseDownPostedAt: CFAbsoluteTime = 0
+    private var lastMouseDragPostedAt: CFAbsoluteTime = 0
+    private var activeDragStepCount: Int = 0
+    private var activePressStartPoint: CGPoint?
     private var lastMouseEventPoint: CGPoint?
     private var lastDragDeltaAnchorPoint: CGPoint?
     private var lastFullDesktopHoverPoint: CGPoint?
@@ -412,6 +415,9 @@ final class InputInjector: @unchecked Sendable {
         }
         remoteMouseButton = nil
         activeMouseEventNumber = 0
+        activeDragStepCount = 0
+        lastMouseDragPostedAt = 0
+        activePressStartPoint = nil
         lastMouseEventPoint = nil
         lastDragDeltaAnchorPoint = nil
         lastFullDesktopHoverPoint = nil
@@ -458,14 +464,17 @@ final class InputInjector: @unchecked Sendable {
         ) else {
             return nil
         }
+        ev.timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000.0)
+        let isDrag = type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
+        let isDown = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+        ev.setDoubleValueField(.mouseEventPressure, value: (isDown || isDrag) ? 1.0 : 0.0)
         if clickCount > 0 {
             ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
         }
         if eventNumber > 0 {
             ev.setIntegerValueField(.mouseEventNumber, value: eventNumber)
         }
-        if deltaX != 0 || deltaY != 0 ||
-            type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
+        if deltaX != 0 || deltaY != 0 || isDrag {
             ev.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
             ev.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
         }
@@ -481,9 +490,37 @@ final class InputInjector: @unchecked Sendable {
         }
         remoteMouseButton = button
         _ = allocateNextMouseEventNumber()
+        activeDragStepCount = 0
+        lastMouseDragPostedAt = 0
+        activePressStartPoint = point
         lastMouseEventPoint = point
         lastDragDeltaAnchorPoint = point
         resetDragOutSessionState(captureBaseline: button == .left)
+    }
+
+    /// Ensures the target app's main runloop has at least one 60Hz frame (~22ms) to process `mouseDown`,
+    /// hit-test draggable window regions (`NSThemeFrame` / Electron `-webkit-app-region: drag`), and attach
+    /// `SLSDragWindowRelativeToMouse` before WAN/relay-burst `mouseDragged` deltas arrive on `injectQueue`.
+    private func paceMouseDragStepAfterPress() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if activeDragStepCount == 0 {
+            let elapsedSinceDown = now - lastMouseDownPostedAt
+            if elapsedSinceDown >= 0 && elapsedSinceDown < 0.022 {
+                let remainUS = useconds_t(((0.022 - elapsedSinceDown) * 1_000_000).rounded())
+                if remainUS > 0 {
+                    usleep(remainUS)
+                }
+            }
+        } else if activeDragStepCount < 3 {
+            let elapsedSinceDrag = now - lastMouseDragPostedAt
+            if elapsedSinceDrag >= 0 && elapsedSinceDrag < 0.006 {
+                let remainUS = useconds_t(((0.006 - elapsedSinceDrag) * 1_000_000).rounded())
+                if remainUS > 0 {
+                    usleep(remainUS)
+                }
+            }
+        }
+        activeDragStepCount &+= 1
     }
 
     /// Computes integer `CGEvent` drag deltas while retaining sub-pixel movement remainders across 120Hz ticks
@@ -940,11 +977,15 @@ final class InputInjector: @unchecked Sendable {
                 beginMousePress(cgButton, at: point)
                 eventNumberForPost = activeMouseEventNumber
                 lastFullDesktopHoverPoint = point
-                let cursorAlreadyParkedAtClickPoint: Bool = {
-                    guard let cur = CGEvent(source: nil)?.location, mainBounds.contains(cur) else { return false }
+                let existingCur = CGEvent(source: nil)?.location
+                let cursorWithinDeadzone: Bool = {
+                    guard let cur = existingCur, mainBounds.contains(cur) else { return false }
                     return hypot(cur.x - point.x, cur.y - point.y) <= 1.5
                 }()
-                if !cursorAlreadyParkedAtClickPoint {
+                // Always pin WindowServer's hardware cursor to `point` on `clickCount == 1` (potential drag start)
+                // so `SLSDragWindowRelativeToMouse` latches from the exact sub-point coordinate; only skip warp on
+                // sequential multi-clicks (`clickCount >= 2`) when already parked at `point`.
+                if !(clickCount >= 2 && cursorWithinDeadzone) {
                     CGWarpMouseCursorPosition(point)
                     CGAssociateMouseAndMouseCursorPosition(1)
                     if let move = makeInjectedMouseCGEvent(
@@ -955,9 +996,12 @@ final class InputInjector: @unchecked Sendable {
                     ) {
                         move.post(tap: .cghidEventTap)
                     }
-                    usleep(8_000)
+                    if !cursorWithinDeadzone {
+                        usleep(8_000)
+                    }
                 }
             } else if type == 3 {
+                paceMouseDragStepAfterPress()
                 let delta = Self.computeSubpixelPreservingDragDelta(to: point, anchor: &lastDragDeltaAnchorPoint)
                 dx = delta.dx
                 dy = delta.dy
@@ -972,6 +1016,9 @@ final class InputInjector: @unchecked Sendable {
                     eventNumberForPost = activeMouseEventNumber
                     remoteMouseButton = nil
                     activeMouseEventNumber = 0
+                    activeDragStepCount = 0
+                    lastMouseDragPostedAt = 0
+                    activePressStartPoint = nil
                     lastMouseEventPoint = nil
                     lastDragDeltaAnchorPoint = nil
                 }
@@ -1018,6 +1065,8 @@ final class InputInjector: @unchecked Sendable {
                 ev.post(tap: .cghidEventTap)
                 if type == 1 {
                     lastMouseDownPostedAt = CFAbsoluteTimeGetCurrent()
+                } else if type == 3 {
+                    lastMouseDragPostedAt = CFAbsoluteTimeGetCurrent()
                 }
             }
             if type == 1 || type == 3 {
@@ -1712,6 +1761,7 @@ final class InputInjector: @unchecked Sendable {
         } else if type == 3 {
             pendingCursorRestore?.cancel()
             pendingCursorRestore = nil
+            paceMouseDragStepAfterPress()
             let delta = Self.computeSubpixelPreservingDragDelta(to: clickPoint, anchor: &lastDragDeltaAnchorPoint)
             dragDeltaX = delta.dx
             dragDeltaY = delta.dy
@@ -1729,6 +1779,9 @@ final class InputInjector: @unchecked Sendable {
                 eventNumberForPost = activeMouseEventNumber
                 remoteMouseButton = nil
                 activeMouseEventNumber = 0
+                activeDragStepCount = 0
+                lastMouseDragPostedAt = 0
+                activePressStartPoint = nil
                 lastMouseEventPoint = nil
                 lastDragDeltaAnchorPoint = nil
             }
@@ -1768,6 +1821,8 @@ final class InputInjector: @unchecked Sendable {
             ev.post(tap: .cghidEventTap)
             if type == 1 {
                 lastMouseDownPostedAt = CFAbsoluteTimeGetCurrent()
+            } else if type == 3 {
+                lastMouseDragPostedAt = CFAbsoluteTimeGetCurrent()
             }
         }
         if type == 2 && (!flags.isEmpty || !activeInjectedModifiers.isEmpty) {

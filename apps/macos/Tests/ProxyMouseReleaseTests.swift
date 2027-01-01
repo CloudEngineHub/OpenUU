@@ -350,6 +350,12 @@ struct ProxyMouseReleaseTests {
         check(cgDrag1.getIntegerValueField(.mouseEventDeltaX) == 28 &&
               cgDrag1.getIntegerValueField(.mouseEventDeltaY) == 14,
               "injected drag CGEvent must preserve integer deltaX/deltaY")
+        check(cgDown1.timestamp > 0 && cgDrag1.timestamp >= cgDown1.timestamp && cgUp1.timestamp >= cgDrag1.timestamp,
+              "injected mouse CGEvents must populate monotonic system-uptime timestamps")
+        check(cgDown1.getDoubleValueField(.mouseEventPressure) == 1.0 &&
+              cgDrag1.getDoubleValueField(.mouseEventPressure) == 1.0 &&
+              cgUp1.getDoubleValueField(.mouseEventPressure) == 0.0,
+              "injected press/drag events must populate mouseEventPressure")
         let evNum2 = injector.allocateNextMouseEventNumber()
         let cgDown2 = injector.makeInjectedMouseCGEvent(
             type: .leftMouseDown,
@@ -359,10 +365,21 @@ struct ProxyMouseReleaseTests {
             eventNumber: evNum2,
             flags: []
         )!
+        let cgDrag2 = injector.makeInjectedMouseCGEvent(
+            type: .leftMouseDragged,
+            point: CGPoint(x: 700, y: 80),
+            button: .left,
+            clickCount: 2,
+            eventNumber: evNum2,
+            deltaX: 60,
+            deltaY: 32,
+            flags: []
+        )!
         check(evNum2 == evNum1 + 1 &&
               NSEvent(cgEvent: cgDown2)?.clickCount == 2 &&
-              NSEvent(cgEvent: cgDown2)?.eventNumber == Int(evNum2),
-              "second press of a double-click must advance mouseEventNumber monotonically while preserving clickCount=2")
+              NSEvent(cgEvent: cgDown2)?.eventNumber == Int(evNum2) &&
+              NSEvent(cgEvent: cgDrag2)?.clickCount == 2,
+              "second press of a double-click must advance mouseEventNumber while preserving clickCount=2 for word-select drags")
 
         // Localized macOS system click-through overlay filtering ("程序坞", "通知中心", "控制中心"):
         let fullScreenRect = CGRect(x: 0, y: 0, width: 2560, height: 1440)
@@ -389,6 +406,56 @@ struct ProxyMouseReleaseTests {
         check(view.deliverDragOutItems([fsPreviewDesc]), "full desktop drag still accepts drag-out descriptors for border handoff")
         check(!view.isShowingInWindowDragPreview, "full desktop stream already shows OS drag image and must not draw duplicate preview")
         view.mouseUp(with: event(.leftMouseUp, x: 350))
+
+        // Full Desktop mode defaults the control bar to detached (above the remote desktop viewport) and,
+        // even when docked inside, only reveals HoverTitlebarView on a <= 4pt top-edge peek so remote
+        // maximized window titlebars (topDist ~ 16..30pt) are never covered or hijacked:
+        let fullDesktopPrefKey = "openuu.fullDesktopTitlebarDetached"
+        let savedFDPref = UserDefaults.standard.object(forKey: fullDesktopPrefKey)
+        defer {
+            if let savedFDPref {
+                UserDefaults.standard.set(savedFDPref, forKey: fullDesktopPrefKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: fullDesktopPrefKey)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: fullDesktopPrefKey)
+        check(ProxyWindowController.resolvedTitlebarDetachedPreference(isFullDesktop: true) == true,
+              "Full Desktop mode must default its control bar to detached so top remote titlebars remain unobstructed")
+        controller.syncRemoteFrameSize(
+            windowID: MultiWindowCaptureManager.fullDesktopWindowID,
+            width: 2560,
+            height: 1440
+        )
+        check(view.isHoverBarSuppressed, "Full Desktop syncRemoteFrameSize must suppress in-canvas hoverBar by default")
+
+        // Even if the user manually docks the hover bar inside Full Desktop mode, hovering a remote maximized
+        // window titlebar (~20pt below top edge) must NOT reveal hoverBar; only a <= 4pt top-edge peek reveals it.
+        view.isHoverBarSuppressed = false
+        window.setFrame(NSRect(x: 80, y: 80, width: 1280, height: 720), display: true)
+        view.layoutSubtreeIfNeeded()
+        func eventAt(_ type: NSEvent.EventType, x: CGFloat, yFromTop: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: NSPoint(x: x, y: view.bounds.height - yFromTop),
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 9,
+                clickCount: 1,
+                pressure: 0
+            )!
+        }
+        view.mouseMoved(with: eventAt(.mouseMoved, x: 640, yFromTop: 22))
+        check(!view.isShowingHoverBar,
+              "hovering remote window titlebar (22pt from top) in Full Desktop mode must not pop up HoverTitlebarView")
+        view.mouseMoved(with: eventAt(.mouseMoved, x: 640, yFromTop: 2))
+        check(view.isShowingHoverBar,
+              "pushing cursor to top 2pt edge in docked Full Desktop mode must still reveal HoverTitlebarView")
+        view.mouseMoved(with: eventAt(.mouseMoved, x: 640, yFromTop: 48))
+        check(!view.isShowingHoverBar,
+              "moving cursor down away from HoverTitlebarView must hide it again")
 
         print("PASS ProxyMouseReleaseTests")
     }
