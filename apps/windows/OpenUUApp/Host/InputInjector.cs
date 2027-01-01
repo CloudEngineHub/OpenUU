@@ -48,6 +48,20 @@ public sealed class InputInjector : IDisposable
 
     private static readonly Lazy<Dictionary<IntPtr, string>> SystemCursorHandles = new(BuildCursorMap);
 
+    /// <summary>
+    /// Post-click cursor restore delay must strictly exceed Windows's <c>GetDoubleClickTime()</c> (~500ms) so
+    /// single-window <c>SilentMode</c> cursor restoration never warps the cursor away between Click 1 and Click 2.
+    /// </summary>
+    internal static int PostClickCursorRestoreDelayMs
+    {
+        get
+        {
+            int sysMs = (int)Win32Interop.GetDoubleClickTime();
+            if (sysMs <= 0) sysMs = 500;
+            return Math.Clamp(sysMs, 500, 1200) + 80;
+        }
+    }
+
     public InputInjector()
     {
         _workerThread = new Thread(WorkerLoop)
@@ -294,7 +308,7 @@ public sealed class InputInjector : IDisposable
                     {
                         InspectAndEmitCursor();
                     }
-                    ScheduleHostCursorRestore(145);
+                    ScheduleHostCursorRestore(PostClickCursorRestoreDelayMs);
                 }
                 break;
             }
@@ -388,20 +402,24 @@ public sealed class InputInjector : IDisposable
                 int type = msg.EventType ?? 0;
                 if (type == 4)
                 {
-                    ScheduleHostCursorRestore(20);
                     return;
                 }
                 int px = (int)Math.Round((msg.X ?? 0f) * dpi);
                 int py = (int)Math.Round((msg.Y ?? 0f) * dpi);
                 uint button = msg.Button ?? 0;
 
+                // Full Desktop mode controls the primary desktop directly; cancel any residual single-window
+                // SilentMode cursor restore so clicks and double-clicks never jump back to a stale coordinate.
+                CancelPendingHostCursorRestore();
+                _savedHostCursor = null;
+
                 if (type == 0)
                 {
                     long nowMs = Environment.TickCount64;
-                    if (nowMs - _lastHoverTickMs < 30) return;
+                    if (nowMs - _lastHoverTickMs < 16) return;
                     _lastHoverTickMs = nowMs;
 
-                    if (!HoverCursorSync || SilentMode)
+                    if (!HoverCursorSync)
                         return;
 
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
@@ -413,7 +431,6 @@ public sealed class InputInjector : IDisposable
                 {
                     _clickInspectGen++;
                     _isHostCursorRestored = false;
-                    CancelPendingHostCursorRestore();
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
                 }
                 else if (type == 1)
@@ -421,7 +438,6 @@ public sealed class InputInjector : IDisposable
                     _clickInspectGen++;
                     _isHostCursorRestored = false;
                     _isRemoteButtonDown = true;
-                    SaveHostCursorBeforeWarp();
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
                     Thread.Sleep(8);
                     uint downFlag = button == 1
@@ -447,7 +463,6 @@ public sealed class InputInjector : IDisposable
                     {
                         InspectAndEmitCursor();
                     }
-                    ScheduleHostCursorRestore(145);
                 }
                 break;
             }

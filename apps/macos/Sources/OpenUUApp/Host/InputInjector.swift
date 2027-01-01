@@ -20,6 +20,16 @@ final class InputInjector: @unchecked Sendable {
     private let injectQueue = DispatchQueue(label: "ren.onekb.openuu.input", qos: .userInteractive)
     private let dragOutExtractQueue = DispatchQueue(label: "ren.onekb.openuu.dragout-extract", qos: .userInitiated)
     private let privateEventSource = CGEventSource(stateID: .privateState)
+    /// Dedicated HID-system mouse event source (`stateID == .hidSystemState`, i.e. `1`) with zero post-warp
+    /// suppression interval. AppKit's `+[NSEvent pressedMouseButtons]`, `NSThemeFrame` titlebar double-click zoom
+    /// (`NSClickGestureRecognizer`), and WindowServer's `SLSDragWindowRelativeToMouse` all query
+    /// `kCGEventSourceStateHIDSystemState`; using `.privateState` left HID button state at `0` and broke both
+    /// remote window dragging and titlebar double-click zoom.
+    private let mouseEventSource: CGEventSource? = {
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.localEventsSuppressionInterval = 0
+        return src
+    }()
     private var activeInjectedModifiers: CGEventFlags = []
     private var activeModifiersUsedHIDTap: Bool = false
     private var activeModifiersPID: pid_t = 0
@@ -28,9 +38,12 @@ final class InputInjector: @unchecked Sendable {
     private var pendingCursorRestore: DispatchWorkItem?
     private var remoteMouseButton: CGMouseButton?
     private var isRemoteMouseButtonDown: Bool { remoteMouseButton != nil }
+    private var nextMouseEventNumber: Int64 = 0
+    private var activeMouseEventNumber: Int64 = 0
     private var lastMouseDownPostedAt: CFAbsoluteTime = 0
     private var lastMouseEventPoint: CGPoint?
     private var lastDragDeltaAnchorPoint: CGPoint?
+    private var lastFullDesktopHoverPoint: CGPoint?
     private struct MultiClickHostAnchor {
         let windowID: CGWindowID
         let button: CGMouseButton
@@ -387,14 +400,21 @@ final class InputInjector: @unchecked Sendable {
     private func releaseHeldMouseButton() {
         guard let button = remoteMouseButton, let point = lastMouseEventPoint else { return }
         let type: CGEventType = button == .right ? .rightMouseUp : (button == .center ? .otherMouseUp : .leftMouseUp)
-        if let event = CGEvent(mouseEventSource: privateEventSource, mouseType: type,
-                               mouseCursorPosition: point, mouseButton: button) {
-            Self.applyModifierFlags([], to: event)
+        if let event = makeInjectedMouseCGEvent(
+            type: type,
+            point: point,
+            button: button,
+            clickCount: 1,
+            eventNumber: activeMouseEventNumber,
+            flags: []
+        ) {
             event.post(tap: .cghidEventTap)
         }
         remoteMouseButton = nil
+        activeMouseEventNumber = 0
         lastMouseEventPoint = nil
         lastDragDeltaAnchorPoint = nil
+        lastFullDesktopHoverPoint = nil
         lastMultiClickAnchor = nil
         resetDragOutSessionState(captureBaseline: false)
     }
@@ -410,6 +430,49 @@ final class InputInjector: @unchecked Sendable {
         lastLoggedUnsupportedDragPBCount = -1
     }
 
+    @discardableResult
+    func allocateNextMouseEventNumber() -> Int64 {
+        nextMouseEventNumber &+= 1
+        if nextMouseEventNumber <= 0 {
+            nextMouseEventNumber = 1
+        }
+        activeMouseEventNumber = nextMouseEventNumber
+        return activeMouseEventNumber
+    }
+
+    func makeInjectedMouseCGEvent(
+        type: CGEventType,
+        point: CGPoint,
+        button: CGMouseButton,
+        clickCount: Int64 = 0,
+        eventNumber: Int64 = 0,
+        deltaX: Int64 = 0,
+        deltaY: Int64 = 0,
+        flags: CGEventFlags = []
+    ) -> CGEvent? {
+        guard let ev = CGEvent(
+            mouseEventSource: mouseEventSource,
+            mouseType: type,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ) else {
+            return nil
+        }
+        if clickCount > 0 {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        }
+        if eventNumber > 0 {
+            ev.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        }
+        if deltaX != 0 || deltaY != 0 ||
+            type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
+            ev.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
+        }
+        Self.applyModifierFlags(flags, to: ev)
+        return ev
+    }
+
     private func beginMousePress(_ button: CGMouseButton, at point: CGPoint) {
         if isRemoteMouseButtonDown {
             releaseHeldMouseButton()
@@ -417,6 +480,7 @@ final class InputInjector: @unchecked Sendable {
             usleep(10_000)
         }
         remoteMouseButton = button
+        _ = allocateNextMouseEventNumber()
         lastMouseEventPoint = point
         lastDragDeltaAnchorPoint = point
         resetDragOutSessionState(captureBaseline: button == .left)
@@ -622,7 +686,7 @@ final class InputInjector: @unchecked Sendable {
             captureHostCursorBeforeWarp()
             CGWarpMouseCursorPosition(point)
             CGAssociateMouseAndMouseCursorPosition(1)
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 2, wheel1: wheelY, wheel2: wheelX, wheel3: 0) {
+            if let ev = CGEvent(scrollWheelEvent2Source: mouseEventSource, units: units, wheelCount: 2, wheel1: wheelY, wheel2: wheelX, wheel3: 0) {
                 if isContinuous {
                     ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                     if scrollPhase != 0 || momentumPhase != 0 {
@@ -632,6 +696,7 @@ final class InputInjector: @unchecked Sendable {
                     ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: rawDy)
                     ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rawDx)
                 }
+                Self.applyModifierFlags(cgFlags(from: msg.modifiers ?? 0), to: ev)
                 ev.location = point
                 ev.post(tap: .cghidEventTap)
             }
@@ -804,9 +869,7 @@ final class InputInjector: @unchecked Sendable {
             let type = msg.event_type ?? 0
             if type == 4 {
                 lastMultiClickAnchor = nil
-                if !targetAppHasOpenFloatingPopover() {
-                    scheduleHostCursorRestore(delayMs: 15, forceEvenIfPopoverOpen: true)
-                }
+                lastFullDesktopHoverPoint = nil
                 return
             }
             let rawPoint = CGPoint(
@@ -814,24 +877,40 @@ final class InputInjector: @unchecked Sendable {
                 y: mainBounds.origin.y + CGFloat(msg.y ?? 0)
             )
             let fullDesktopID = CGWindowID(MultiWindowCaptureManager.fullDesktopWindowID)
+            // Full Desktop mode controls the Host main display directly; cancel any residual single-window
+            // silent-mode cursor restoration so the desktop cursor never warps away after clicks.
+            pendingCursorRestore?.cancel()
+            pendingCursorRestore = nil
+            savedHostCursorPosition = nil
+
             if type == 0 {
                 let now = CFAbsoluteTimeGetCurrent()
                 if shouldSuppressPostClickHoverMove(windowID: fullDesktopID, point: rawPoint, now: now) {
                     return
                 }
-                if now - lastHoverTime < 0.03 { return }
+                if now - lastHoverTime < 0.016 { return }
                 lastHoverTime = now
-                guard hoverCursorSync && !silentMode else { return }
-                CGWarpMouseCursorPosition(rawPoint)
-                CGAssociateMouseAndMouseCursorPosition(1)
-                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: rawPoint, mouseButton: .left) {
+                guard hoverCursorSync else { return }
+                if let cur = CGEvent(source: nil)?.location, !mainBounds.contains(cur) {
+                    CGWarpMouseCursorPosition(rawPoint)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                }
+                let hoverDelta = Self.computeSubpixelPreservingDragDelta(to: rawPoint, anchor: &lastFullDesktopHoverPoint)
+                if let move = makeInjectedMouseCGEvent(
+                    type: .mouseMoved,
+                    point: rawPoint,
+                    button: .left,
+                    deltaX: hoverDelta.dx,
+                    deltaY: hoverDelta.dy,
+                    flags: flags
+                ) {
                     move.post(tap: .cghidEventTap)
                 }
                 inspectAndEmitCursorShape()
                 return
             }
             let button = msg.button ?? 0
-            let clickCount = Int64(msg.click_count ?? 1)
+            let clickCount = max(1, Int64(msg.click_count ?? 1))
             let cgButton: CGMouseButton = button == 1 ? .right : (button == 2 ? .center : .left)
             let point = resolveMultiClickAdjustedPoint(
                 windowID: fullDesktopID,
@@ -856,36 +935,47 @@ final class InputInjector: @unchecked Sendable {
             }
             var dx: Int64 = 0
             var dy: Int64 = 0
+            var eventNumberForPost = activeMouseEventNumber
             if type == 1 {
                 beginMousePress(cgButton, at: point)
-                captureHostCursorBeforeWarp()
+                eventNumberForPost = activeMouseEventNumber
+                lastFullDesktopHoverPoint = point
                 let cursorAlreadyParkedAtClickPoint: Bool = {
-                    guard clickCount >= 2, let cur = CGEvent(source: nil)?.location else { return false }
+                    guard let cur = CGEvent(source: nil)?.location, mainBounds.contains(cur) else { return false }
                     return hypot(cur.x - point.x, cur.y - point.y) <= 1.5
                 }()
                 if !cursorAlreadyParkedAtClickPoint {
                     CGWarpMouseCursorPosition(point)
                     CGAssociateMouseAndMouseCursorPosition(1)
-                    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: cgButton) {
+                    if let move = makeInjectedMouseCGEvent(
+                        type: .mouseMoved,
+                        point: point,
+                        button: cgButton,
+                        flags: flags
+                    ) {
                         move.post(tap: .cghidEventTap)
                     }
                     usleep(8_000)
                 }
             } else if type == 3 {
-                pendingCursorRestore?.cancel()
-                pendingCursorRestore = nil
                 let delta = Self.computeSubpixelPreservingDragDelta(to: point, anchor: &lastDragDeltaAnchorPoint)
                 dx = delta.dx
                 dy = delta.dy
                 lastMouseEventPoint = point
+                lastFullDesktopHoverPoint = point
+                if let cur = CGEvent(source: nil)?.location, !mainBounds.contains(cur) {
+                    CGWarpMouseCursorPosition(point)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                }
             } else if type == 2 {
                 if remoteMouseButton == cgButton {
+                    eventNumberForPost = activeMouseEventNumber
                     remoteMouseButton = nil
+                    activeMouseEventNumber = 0
                     lastMouseEventPoint = nil
                     lastDragDeltaAnchorPoint = nil
                 }
-                pendingCursorRestore?.cancel()
-                pendingCursorRestore = nil
+                lastFullDesktopHoverPoint = point
                 let elapsedSinceDown = CFAbsoluteTimeGetCurrent() - lastMouseDownPostedAt
                 if elapsedSinceDown >= 0 && elapsedSinceDown < 0.016 {
                     let remainUS = useconds_t(((0.016 - elapsedSinceDown) * 1_000_000).rounded())
@@ -894,7 +984,7 @@ final class InputInjector: @unchecked Sendable {
                     }
                 }
                 if let cur = CGEvent(source: nil)?.location,
-                   hypot(cur.x - point.x, cur.y - point.y) > 2.0 {
+                   (!mainBounds.contains(cur) || hypot(cur.x - point.x, cur.y - point.y) > 2.0) {
                     CGWarpMouseCursorPosition(point)
                     CGAssociateMouseAndMouseCursorPosition(1)
                 }
@@ -915,13 +1005,16 @@ final class InputInjector: @unchecked Sendable {
             if type == 1 && !flags.isEmpty {
                 transitionInjectedModifiers(to: flags, useHIDTap: true, pid: 0)
             }
-            if let ev = CGEvent(mouseEventSource: privateEventSource, mouseType: cgType, mouseCursorPosition: point, mouseButton: cgButton) {
-                ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
-                if type == 3 {
-                    ev.setIntegerValueField(.mouseEventDeltaX, value: dx)
-                    ev.setIntegerValueField(.mouseEventDeltaY, value: dy)
-                }
-                Self.applyModifierFlags(flags, to: ev)
+            if let ev = makeInjectedMouseCGEvent(
+                type: cgType,
+                point: point,
+                button: cgButton,
+                clickCount: clickCount,
+                eventNumber: eventNumberForPost,
+                deltaX: dx,
+                deltaY: dy,
+                flags: flags
+            ) {
                 ev.post(tap: .cghidEventTap)
                 if type == 1 {
                     lastMouseDownPostedAt = CFAbsoluteTimeGetCurrent()
@@ -945,18 +1038,67 @@ final class InputInjector: @unchecked Sendable {
                 } else {
                     inspectAndEmitCursorShape()
                 }
-                scheduleHostCursorRestore(delayMs: Self.postClickCursorRestoreDelayMs)
             }
 
         case "scroll":
+            let fullDesktopID = CGWindowID(MultiWindowCaptureManager.fullDesktopWindowID)
             let point = CGPoint(
                 x: mainBounds.origin.x + CGFloat(msg.x ?? 0),
                 y: mainBounds.origin.y + CGFloat(msg.y ?? 0)
             )
-            let dx = Int32(msg.delta_x ?? 0)
-            let dy = Int32(msg.delta_y ?? 0)
-            let units: CGScrollEventUnit = (msg.is_continuous ?? true) ? .pixel : .line
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            let rawDx = Double(msg.delta_x ?? 0)
+            let rawDy = Double(msg.delta_y ?? 0)
+            let isContinuous = msg.is_continuous ?? true
+            let scrollPhase = msg.scroll_phase ?? 0
+            let momentumPhase = msg.momentum_phase ?? 0
+            let units: CGScrollEventUnit = isContinuous ? .pixel : .line
+
+            let wheelX: Int32
+            let wheelY: Int32
+            if isContinuous {
+                if fullDesktopID != lastScrollWindowID || scrollPhase == 1 {
+                    scrollRemainderX = 0
+                    scrollRemainderY = 0
+                    lastScrollWindowID = fullDesktopID
+                }
+                scrollRemainderX += rawDx
+                scrollRemainderY += rawDy
+                let wx = scrollRemainderX.rounded(.towardZero)
+                let wy = scrollRemainderY.rounded(.towardZero)
+                scrollRemainderX -= wx
+                scrollRemainderY -= wy
+                if scrollPhase == 4 || momentumPhase == 3 {
+                    scrollRemainderX = 0
+                    scrollRemainderY = 0
+                }
+                wheelX = Int32(clamping: Int(wx))
+                wheelY = Int32(clamping: Int(wy))
+            } else {
+                wheelX = Int32(rawDx.rounded())
+                wheelY = Int32(rawDy.rounded())
+            }
+
+            if wheelX == 0 && wheelY == 0 && scrollPhase == 0 && momentumPhase == 0 {
+                return
+            }
+
+            if let cur = CGEvent(source: nil)?.location,
+               (!mainBounds.contains(cur) || hypot(cur.x - point.x, cur.y - point.y) > 2.0) {
+                CGWarpMouseCursorPosition(point)
+                CGAssociateMouseAndMouseCursorPosition(1)
+            }
+            lastFullDesktopHoverPoint = point
+            if let ev = CGEvent(scrollWheelEvent2Source: mouseEventSource, units: units, wheelCount: 2, wheel1: wheelY, wheel2: wheelX, wheel3: 0) {
+                if isContinuous {
+                    ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                    if scrollPhase != 0 || momentumPhase != 0 {
+                        ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(scrollPhase))
+                        ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase))
+                    }
+                    ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: rawDy)
+                    ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rawDx)
+                }
+                Self.applyModifierFlags(flags, to: ev)
                 ev.location = point
                 ev.post(tap: .cghidEventTap)
             }
@@ -1171,6 +1313,45 @@ final class InputInjector: @unchecked Sendable {
         return AXWindowLookup.cgBounds(of: windowID) ?? AXWindowLookup.frame(of: axWin) ?? CGRect(origin: origin, size: size)
     }
 
+    /// Identifies macOS system click-through overlay layers (`layer >= 20`, such as Dock / Stage Manager /
+    /// Notification Center / Control Center / Window Server) across both English and localized system languages
+    /// (e.g. `"程序坞"`, `"通知中心"`, `"控制中心"` on Simplified Chinese macOS).
+    static func isClickThroughSystemOverlayWindow(
+        owner: String?,
+        bundleID: String?,
+        layer: Int,
+        bounds: CGRect?
+    ) -> Bool {
+        guard layer >= 20 else { return false }
+        if let bid = bundleID?.lowercased() {
+            if bid == "com.apple.notificationcenterui" ||
+                bid == "com.apple.controlcenter" ||
+                bid == "com.apple.windowmanager" ||
+                bid == "com.apple.universalcontrol" {
+                return true
+            }
+            if bid == "com.apple.dock",
+               let b = bounds,
+               b.width >= 500 && b.height >= 400 {
+                return true
+            }
+        }
+        if let owner {
+            if owner == "Window Server" ||
+                owner == "Notification Center" || owner == "通知中心" ||
+                owner == "Control Center" || owner == "控制中心" ||
+                owner == "WindowManager" {
+                return true
+            }
+            if (owner == "Dock" || owner == "程序坞"),
+               let b = bounds,
+               b.width >= 500 && b.height >= 400 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Returns the topmost on-screen normal/popover window at `point` (front-to-back WindowServer Z-order).
     private func topmostWindowAtPoint(_ point: CGPoint) -> (windowID: CGWindowID, pid: pid_t, layer: Int)? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -1179,20 +1360,6 @@ final class InputInjector: @unchecked Sendable {
         for info in list {
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
             guard layer >= 0 && layer < 400 else { continue }
-            if layer >= 20, let owner = info[kCGWindowOwnerName as String] as? String {
-                // macOS Notification Center / Control Center / Window Server / Dock maintain full-screen
-                // transparent click-through overlay layers (e.g. layer 20/23) that do not actually
-                // occlude clicks; treating them as occluders wastes ~130ms on every single click.
-                if owner == "Notification Center" || owner == "Window Server" || owner == "Control Center" {
-                    continue
-                }
-                if owner == "Dock",
-                   let dict = info[kCGWindowBounds as String] as? NSDictionary,
-                   let b = CGRect(dictionaryRepresentation: dict),
-                   b.width >= 500 && b.height >= 400 {
-                    continue
-                }
-            }
             if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 {
                 continue
             }
@@ -1201,8 +1368,15 @@ final class InputInjector: @unchecked Sendable {
                   bounds.contains(point) else {
                 continue
             }
-            let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
             let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            if layer >= 20 {
+                let owner = info[kCGWindowOwnerName as String] as? String
+                let bundleID = pid != 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
+                if Self.isClickThroughSystemOverlayWindow(owner: owner, bundleID: bundleID, layer: layer, bounds: bounds) {
+                    continue
+                }
+            }
+            let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
             if wid != 0 && pid != 0 {
                 return (wid, pid_t(pid), layer)
             }
@@ -1428,7 +1602,12 @@ final class InputInjector: @unchecked Sendable {
             }
             CGWarpMouseCursorPosition(prepared.point)
             CGAssociateMouseAndMouseCursorPosition(1)
-            if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prepared.point, mouseButton: .left) {
+            if let move = makeInjectedMouseCGEvent(
+                type: .mouseMoved,
+                point: prepared.point,
+                button: .left,
+                flags: flags
+            ) {
                 move.post(tap: .cghidEventTap)
             }
             inspectAndEmitCursorShape()
@@ -1473,9 +1652,12 @@ final class InputInjector: @unchecked Sendable {
 
         var dragDeltaX: Int64 = 0
         var dragDeltaY: Int64 = 0
+        var eventNumberForPost = activeMouseEventNumber
+        let normalizedClicks = max(1, clickCount)
 
         if type == 1 {
             beginMousePress(cgButton, at: clickPoint)
+            eventNumberForPost = activeMouseEventNumber
             captureHostCursorBeforeWarp()
 
             let changedZOrder = bringTargetWindowToFront(
@@ -1508,13 +1690,18 @@ final class InputInjector: @unchecked Sendable {
             // On sequential multi-clicks (`clickCount >= 2`) where focus did not change and the cursor is already
             // parked at `clickPoint`, skip the redundant `.mouseMoved` + 8-16ms settle sleep so Click 2 lands promptly.
             let cursorAlreadyParkedAtClickPoint: Bool = {
-                guard clickCount >= 2, !changedZOrder, let cur = CGEvent(source: nil)?.location else { return false }
+                guard normalizedClicks >= 2, !changedZOrder, let cur = CGEvent(source: nil)?.location else { return false }
                 return hypot(cur.x - clickPoint.x, cur.y - clickPoint.y) <= 1.5
             }()
             if !cursorAlreadyParkedAtClickPoint {
                 CGWarpMouseCursorPosition(clickPoint)
                 CGAssociateMouseAndMouseCursorPosition(1)
-                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: clickPoint, mouseButton: cgButton) {
+                if let move = makeInjectedMouseCGEvent(
+                    type: .mouseMoved,
+                    point: clickPoint,
+                    button: cgButton,
+                    flags: flags
+                ) {
                     move.post(tap: .cghidEventTap)
                 }
                 // Give popovers/context menus (e.g. Qt QMenu / WeChat avatar right-click menu) a full 16ms 60Hz runloop
@@ -1539,7 +1726,9 @@ final class InputInjector: @unchecked Sendable {
             }
         } else if type == 2 {
             if remoteMouseButton == cgButton {
+                eventNumberForPost = activeMouseEventNumber
                 remoteMouseButton = nil
+                activeMouseEventNumber = 0
                 lastMouseEventPoint = nil
                 lastDragDeltaAnchorPoint = nil
             }
@@ -1566,13 +1755,16 @@ final class InputInjector: @unchecked Sendable {
         if type == 1 && !flags.isEmpty {
             transitionInjectedModifiers(to: flags, useHIDTap: true, pid: 0)
         }
-        if let ev = CGEvent(mouseEventSource: privateEventSource, mouseType: cgType, mouseCursorPosition: clickPoint, mouseButton: cgButton) {
-            ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
-            if type == 3 {
-                ev.setIntegerValueField(.mouseEventDeltaX, value: dragDeltaX)
-                ev.setIntegerValueField(.mouseEventDeltaY, value: dragDeltaY)
-            }
-            Self.applyModifierFlags(flags, to: ev)
+        if let ev = makeInjectedMouseCGEvent(
+            type: cgType,
+            point: clickPoint,
+            button: cgButton,
+            clickCount: normalizedClicks,
+            eventNumber: eventNumberForPost,
+            deltaX: dragDeltaX,
+            deltaY: dragDeltaY,
+            flags: flags
+        ) {
             ev.post(tap: .cghidEventTap)
             if type == 1 {
                 lastMouseDownPostedAt = CFAbsoluteTimeGetCurrent()

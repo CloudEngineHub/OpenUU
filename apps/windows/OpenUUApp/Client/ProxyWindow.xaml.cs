@@ -1758,7 +1758,8 @@ public partial class ProxyWindow : Window
 
     private void ShowOrUpdateInWindowDragPreview(System.Windows.Point local)
     {
-        if (_pendingDragOutItems.Count == 0 || _didStartLocalDragOut || !_isLeftMouseDown)
+        if (_currentWindowId == MultiWindowCaptureManager.FullDesktopWindowId ||
+            _pendingDragOutItems.Count == 0 || _didStartLocalDragOut || !_isLeftMouseDown)
         {
             HideInWindowDragPreview();
             return;

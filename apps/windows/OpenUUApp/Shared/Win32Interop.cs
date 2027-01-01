@@ -219,6 +219,9 @@ public static class Win32Interop
     internal static extern bool IsZoomed(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    internal static extern uint GetDoubleClickTime();
+
+    [DllImport("user32.dll")]
     internal static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]

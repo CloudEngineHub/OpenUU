@@ -6,8 +6,8 @@
 // - Always-on-top Document Picture-in-Picture (Chrome/Edge 116+)
 // - Native CJK IME input, cross-OS shortcut translation, clipboard sync, drag-drop file transfer
 
-import { detectLang, setLang, t } from "./i18n.js?v=0.14.0-exp.3";
-import { RemoteToolsController } from "./tools.js?v=0.14.0-exp.3";
+import { detectLang, setLang, t } from "./i18n.js?v=0.14.0-exp.4";
+import { RemoteToolsController } from "./tools.js?v=0.14.0-exp.4";
 import {
   CODE_TO_MAC_KEYCODE,
   buildModifierMask,
@@ -15,23 +15,23 @@ import {
   isSelectNavigationKey,
   createImeInputController,
   createRemoteKeyboardController,
-} from "./keymap.js?v=0.14.0-exp.3";
+} from "./keymap.js?v=0.14.0-exp.4";
 import {
   probeHevcWebCodecsSupport,
   WindowVideoDecoder,
   RemoteAudioPlayer,
-} from "./media.js?v=0.14.0-exp.3";
+} from "./media.js?v=0.14.0-exp.4";
 import {
   ENHANCE_STORAGE_KEY,
   normalizeEnhanceLevel,
   paintVideoSource,
-} from "./enhance.js?v=0.14.0-exp.3";
+} from "./enhance.js?v=0.14.0-exp.4";
 import {
   OpenUUHybridClient,
   DEFAULT_COORD_URL,
   DEFAULT_RELAY_URL,
   DEFAULT_RELAY_AUTH_TOKEN,
-} from "./transport.js?v=0.14.0-exp.3";
+} from "./transport.js?v=0.14.0-exp.4";
 
 // Tag the master workbench window so child pop-outs spawned by other pop-outs can resolve it directly.
 window.__openuuMaster = true;

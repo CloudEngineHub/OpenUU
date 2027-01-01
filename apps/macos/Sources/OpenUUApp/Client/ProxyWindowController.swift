@@ -2129,7 +2129,10 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     private func showOrUpdateInWindowDragPreview(at local: NSPoint) {
-        guard !pendingDragOutItems.isEmpty, !didStartLocalDragOut, mousePresses[0] != nil,
+        // In Full Desktop mode, ScreenCaptureKit already captures macOS CoreDrag's real system drag image;
+        // only synthesize the local floating preview inside single-window Coherence streams.
+        guard remoteWindowID != MultiWindowCaptureManager.fullDesktopWindowID,
+              !pendingDragOutItems.isEmpty, !didStartLocalDragOut, mousePresses[0] != nil,
               bounds.contains(local) else {
             hideInWindowDragPreview()
             return

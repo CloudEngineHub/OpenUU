@@ -305,6 +305,91 @@ struct ProxyMouseReleaseTests {
         check(sink.events.map(\.type) == [1, 2, 0] && abs(sink.events[2].x - 140) < 1,
               "moving >12pt away from click must immediately resume normal hover events")
 
+        // Host mouse CGEvent source & eventNumber regression checks (required by macOS WindowServer titlebar drag
+        // `SLSDragWindowRelativeToMouse` and `NSThemeFrame` titlebar double-click zoom `NSClickGestureRecognizer`):
+        let injector = InputInjector()
+        let evNum1 = injector.allocateNextMouseEventNumber()
+        let cgDown1 = injector.makeInjectedMouseCGEvent(
+            type: .leftMouseDown,
+            point: CGPoint(x: 640, y: 48),
+            button: .left,
+            clickCount: 1,
+            eventNumber: evNum1,
+            flags: []
+        )!
+        let cgDrag1 = injector.makeInjectedMouseCGEvent(
+            type: .leftMouseDragged,
+            point: CGPoint(x: 668, y: 62),
+            button: .left,
+            clickCount: 1,
+            eventNumber: evNum1,
+            deltaX: 28,
+            deltaY: 14,
+            flags: []
+        )!
+        let cgUp1 = injector.makeInjectedMouseCGEvent(
+            type: .leftMouseUp,
+            point: CGPoint(x: 668, y: 62),
+            button: .left,
+            clickCount: 1,
+            eventNumber: evNum1,
+            flags: []
+        )!
+        let hidStateRaw = Int64(CGEventSourceStateID.hidSystemState.rawValue)
+        check(cgDown1.getIntegerValueField(.eventSourceStateID) == hidStateRaw &&
+              cgDrag1.getIntegerValueField(.eventSourceStateID) == hidStateRaw &&
+              cgUp1.getIntegerValueField(.eventSourceStateID) == hidStateRaw,
+              "injected mouse events must use .hidSystemState so NSEvent.pressedMouseButtons reflects remote presses")
+        let nsDown1 = NSEvent(cgEvent: cgDown1)!
+        let nsDrag1 = NSEvent(cgEvent: cgDrag1)!
+        let nsUp1 = NSEvent(cgEvent: cgUp1)!
+        check(nsDown1.eventNumber == Int(evNum1) &&
+              nsDrag1.eventNumber == Int(evNum1) &&
+              nsUp1.eventNumber == Int(evNum1),
+              "matching down/drag/up sequence must share the same non-zero mouseEventNumber")
+        check(cgDrag1.getIntegerValueField(.mouseEventDeltaX) == 28 &&
+              cgDrag1.getIntegerValueField(.mouseEventDeltaY) == 14,
+              "injected drag CGEvent must preserve integer deltaX/deltaY")
+        let evNum2 = injector.allocateNextMouseEventNumber()
+        let cgDown2 = injector.makeInjectedMouseCGEvent(
+            type: .leftMouseDown,
+            point: CGPoint(x: 640, y: 48),
+            button: .left,
+            clickCount: 2,
+            eventNumber: evNum2,
+            flags: []
+        )!
+        check(evNum2 == evNum1 + 1 &&
+              NSEvent(cgEvent: cgDown2)?.clickCount == 2 &&
+              NSEvent(cgEvent: cgDown2)?.eventNumber == Int(evNum2),
+              "second press of a double-click must advance mouseEventNumber monotonically while preserving clickCount=2")
+
+        // Localized macOS system click-through overlay filtering ("程序坞", "通知中心", "控制中心"):
+        let fullScreenRect = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        check(InputInjector.isClickThroughSystemOverlayWindow(
+            owner: "程序坞", bundleID: "com.apple.dock", layer: 20, bounds: fullScreenRect
+        ), "full-screen localized Dock ('程序坞') layer-20 backdrop must be treated as click-through")
+        check(InputInjector.isClickThroughSystemOverlayWindow(
+            owner: "通知中心", bundleID: nil, layer: 23, bounds: fullScreenRect
+        ), "localized Notification Center ('通知中心') overlay must be treated as click-through")
+        check(!InputInjector.isClickThroughSystemOverlayWindow(
+            owner: "ChatGPT", bundleID: "com.openai.chat", layer: 0, bounds: fullScreenRect
+        ), "normal layer-0 application windows must never be filtered out as system overlays")
+
+        // Full Desktop proxy view must NOT render duplicate synthetic InWindowDragPreviewView:
+        view.remoteWindowID = MultiWindowCaptureManager.fullDesktopWindowID
+        sink.events.removeAll()
+        view.mouseDown(with: event(.leftMouseDown, x: 400))
+        view.mouseDragged(with: event(.leftMouseDragged, x: 350))
+        let fsPreviewDesc = DragOutTransferCoordinator.shared.registerTransferStarted(
+            blobID: "test-fs-drag-\(UUID().uuidString)",
+            filename: "notes.txt",
+            totalBytes: 512
+        )
+        check(view.deliverDragOutItems([fsPreviewDesc]), "full desktop drag still accepts drag-out descriptors for border handoff")
+        check(!view.isShowingInWindowDragPreview, "full desktop stream already shows OS drag image and must not draw duplicate preview")
+        view.mouseUp(with: event(.leftMouseUp, x: 350))
+
         print("PASS ProxyMouseReleaseTests")
     }
 }

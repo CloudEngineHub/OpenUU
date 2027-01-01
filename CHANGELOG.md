@@ -4,6 +4,42 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.14.0-exp.4] - 2027-01-01 (Beta Pre-release)
+
+### English
+
+**Beta update (`exp.4`) fixing Full-Desktop remote window dragging, titlebar double-click zoom/enlarge, and live hover cursor synchronization on macOS & Windows Hosts — alongside localized macOS system click-through overlay filtering (`"程序坞"` / `"通知中心"` / `"控制中心"`) and all `v0.14.0` Beta features (Windows controller typing & lock-screen PIN/password input, WeChat / remote-app file drag-out & live in-window drag follower, cloud direct-IP backup relays, native Remote File Manager folder drag-out/drop-in, key-hold auto-repeat, and `A → B → A` clipboard sync).**
+
+> **Important:** Please update **the Host (and Controller)** to `v0.14.0-exp.4` so the macOS / Windows Host HID mouse event source and Full-Desktop live cursor sync fixes take effect.
+
+#### What's New & Fixed in `v0.14.0-exp.4`
+- **Restore Window Dragging & Titlebar Double-Click Zoom on macOS Host (`InputInjector`).** Fixed an issue where mouse down/drag/up events used `CGEventSource(stateID: .privateState)` (originally introduced for keyboard modifier isolation) without paired `kCGMouseEventNumber` values. Because macOS `+[NSEvent pressedMouseButtons]`, `NSThemeFrame` titlebar double-click zoom (`NSClickGestureRecognizer`), and `WindowServer`'s server-side window drag (`SLSDragWindowRelativeToMouse`) all query `kCGEventSourceStateHIDSystemState`, `.privateState` left the HID button mask at `0` and caused both window titlebar dragging and double-click zoom to abort immediately. Mouse and scroll events now use a dedicated `.hidSystemState` `CGEventSource` (`localEventsSuppressionInterval = 0`) with monotonically paired `mouseEventNumber` values across `down → drag → up` while still explicitly sanitizing modifier flags.
+- **Fix Full-Desktop Hover Cursor Sync & Eliminate Post-Click Cursor Snap-Back (macOS & Windows Hosts, `InputInjector.swift`, `InputInjector.cs`).** Decoupled Full-Desktop mode (`0x7FFFFF00`) from Single-Window `silentMode`: passive hover movements (`type == 0`) now continuously synchronize the Host cursor and window-edge resize pointers in Full-Desktop mode, clicks no longer warp the desktop cursor back to a stale pre-click coordinate ~580 ms after release, Full-Desktop trackpad scrolling preserves sub-pixel remainders, and Windows Single-Window post-click cursor restore now respects `GetDoubleClickTime() + 80 ms` so double-clicks are never interrupted mid-click.
+- **Localized macOS System Click-Through Overlay Filtering & Clean Full-Desktop Drag Visuals (`InputInjector.swift`, `ProxyWindowController`, `ProxyWindow`).** `topmostWindowAtPoint` now filters full-screen `layer >= 20` click-through system backdrops by both bundle ID (`com.apple.dock`, `com.apple.notificationcenterui`, `com.apple.controlcenter`, `com.apple.WindowManager`) and localized names (`"程序坞"`, `"通知中心"`, `"控制中心"`), removing ~35 ms false-occlusion retries on non-English macOS systems. Also suppressed the single-window synthetic file drag preview badge during Full-Desktop streams where the OS drag icon is already captured natively.
+
+#### `v0.14.0` Beta Feature Highlights (Carried Forward from `exp.1`–`exp.3`)
+- **Windows Controller Typing & Lock-Screen (`Winlogon`) PIN/Password Input (`exp.3`, [#109](https://github.com/onekb/OpenUU/issues/109)).** Restored printable character & IME commits through `ImeTextSink` on Windows Controllers and added hardware VK/scancode credential typing on Windows `Winlogon` Lock Screens.
+- **WeChat / Remote-App File Drag-Out & Live In-Window Visual Follower (`exp.2`).** Instant `.drag` pasteboard probing on drag start, sub-pixel `< 0.5pt` drag remainder preservation, `file:///.file/id=...` reference resolution, and a click-through in-window file drag follower badge before border handoff.
+- **Cloud-Dispatched Direct-IP Backup Relays & Daily Side-by-Side Diff Prompt.** Multi-node backup relays supporting bare `IP` / `IP:port` endpoints, widened inline `[ Endpoint / Bare IP ]  [ Per-Node Auth Token ]` dual-box inputs across all platforms, first-launch silent auto-claim from `/v1/relay-pool`, and a custom side-by-side comparison dialog on 24-hour checks.
+- **Native Folder Drag-Out / Drop-In in Remote File Manager, Key-Hold Auto-Repeat & `A → B → A` Clipboard Sync (#99).** Native Finder folder drag-out/drop-in with video-aware upload pacing, cross-platform held-key auto-repeat & mobile sticky modifiers, `A → B → A` clipboard origin tracking, Three-Finger Drag release recovery, and WeChat 4.0 popover routing.
+
+### 简体中文
+
+**Beta 更新版（`exp.4`）：修复全屏远程（整台电脑桌面）模式下无法拖动窗口位置、双击窗口标题栏无法放大，以及鼠标悬停不同步/点击后光标回弹的问题（覆盖 macOS 与 Windows 被控端），同时修复中文 macOS 下 `"程序坞"` / `"通知中心"` / `"控制中心"` 透明系统层误判遮挡的问题；并完整包含 `v0.14.0` Beta 全部新特性（Windows 控制端打字与被控端锁屏 PIN/密码输入、微信/远程应用文件拖出与窗口内跟随预览、云端裸 IP 备用中继、远程文件管理器原生文件夹拖出/拖入、全平台长按连发与 `A → B → A` 双向剪贴板同步）。**
+
+> **升级提示：** 请将**被控端（建议主控端同步）更新至 `v0.14.0-exp.4`**，以使全屏远程窗口拖拽、双击标题栏放大及实时光标同步修复完整生效。
+
+#### `v0.14.0-exp.4` 核心修复与改进
+- **修复 macOS 被控端无法拖动窗口位置、双击标题栏无法放大的问题（`InputInjector`）。** 修复此前鼠标按下/拖拽/抬起沿用键盘隔离的 `.privateState` 私有事件源且未分配配对 `kCGMouseEventNumber` 的问题：由于 macOS `+[NSEvent pressedMouseButtons]`、`NSThemeFrame` 标题栏双击放大手势（`NSClickGestureRecognizer`）以及 `WindowServer` 窗口标题栏拖拽（`SLSDragWindowRelativeToMouse`）底层均查询 `kCGEventSourceStateHIDSystemState` 全局 HID 按键状态，私有事件源会导致系统判定左键未按下而立即中止窗口拖动与双击放大。现为鼠标和滚轮事件独立采用 `.hidSystemState` 事件源（置 `localEventsSuppressionInterval = 0`），为每次 `按下 → 拖拽 → 抬起` 分配单调递增的成对 `mouseEventNumber`，并继续显式清理物理修饰键继承。
+- **修复全屏远程鼠标悬停不同步与点击后光标回弹（macOS & Windows 被控端，`InputInjector.swift`、`InputInjector.cs`）。** 将整台电脑桌面模式（`0x7FFFFF00`）与单窗口「静默点击模式（`silentMode`）」解耦：全屏远程下鼠标未按下时的悬停移动（`type == 0`）可实时同步被控端光标与窗口边缘缩放指针，点击松开后不再把桌面光标瞬移回旧坐标，全屏触控板滚动补齐亚像素连续余数保留；同时将 Windows 单窗口点击后光标回弹延迟对齐系统 `GetDoubleClickTime() + 80ms`，避免双击中途光标被拉走。
+- **中文/多语言 macOS 系统透明叠层过滤与全屏拖拽去重影（`InputInjector.swift`、`ProxyWindowController`、`ProxyWindow`）。** `topmostWindowAtPoint` 新增按 Bundle ID（`com.apple.dock`、`com.apple.notificationcenterui`、`com.apple.controlcenter`、`com.apple.WindowManager`）及本地化名称（`"程序坞"`、`"通知中心"`、`"控制中心"`）过滤 `layer >= 20` 全屏透明层，消除中文系统每次点击误判被 `"程序坞"` 遮挡产生的约 35ms 额外等待；同时在全屏桌面流中自动隐藏单窗口专用的合成拖拽跟随预览浮层，避免与系统真实拖拽图标重影。
+
+#### `v0.14.0` Beta 核心特性汇总（承接自 `exp.1`–`exp.3`）
+- **Windows 控制端打字与被控端锁屏（`Winlogon`）PIN / 密码输入修复（`exp.3`，[#109](https://github.com/onekb/OpenUU/issues/109)）。** 修复 Windows 控制端 `ImeTextSink` 普通字符与输入法上屏提交，并支持在 Windows `Winlogon` 锁屏界面通过硬件虚拟键码/扫描码输入 PIN 与密码。
+- **微信及远程应用文件拖出与窗口内实时“跟着走”预览（`exp.2`）。** 起拖即时探测 `.drag` 剪贴板，保留 120Hz `< 0.5pt` 亚像素拖拽余数与 `file:///.file/id=...` 引用解析，并在单窗口越界移交本机访达/资源管理器前提供实时跟随光标的文件浮层。
+- **云端下发裸 IP 备用中继与每日双栏对比提醒。** 支持多备用中继与裸 `IP` / `IP:端口` 直连自动协商，全平台统一加宽 `[ 节点地址 / 裸 IP ]  [ 独立鉴权密钥 ]` 同行双框输入，首次自动申领云端 `/v1/relay-pool` 备用节点，每 24 小时变更时弹出双栏对比面板。
+- **远程文件管理器原生文件夹拖出 / 拖入、全平台长按连发与 `A → B → A` 剪贴板同步（#99）。** 支持远端文件夹直拖访达与视频优先上传流控，补齐多平台长按连发与移动端粘滞修饰键保持、修复 `A → B → A` 重复复制同步，并适配三指拖移释放恢复与微信 4.0 浮窗交互。
+
 ## [v0.14.0-exp.3] - 2027-01-01 (Beta Pre-release)
 
 ### English
